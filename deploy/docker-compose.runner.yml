@@ -1,25 +1,25 @@
 # Override / companion compose for the GitHub Actions self-hosted runner.
 # Use alongside the main stack without editing docker-compose.yml:
 #
-#   cp runner.env.example runner.env   # fill REPO_URL + token
-#   docker compose -f docker-compose.yml -f docker-compose.runner.yml --env-file runner.env up -d gha-runner
+#   cp env/runner.env.example env/runner.env   # fill REPO_URL + token
+#   docker compose -f docker-compose.yml -f docker-compose.runner.yml \
+#     --env-file env/runner.env up -d gha-runner
 #
 # Or runner-only:
-#   docker compose -f docker-compose.runner.yml --env-file runner.env up -d
+#   docker compose -f docker-compose.runner.yml --env-file env/runner.env up -d
 
 services:
   gha-runner:
     build:
       context: .
-      dockerfile: Dockerfile.runner
+      dockerfile: docker/Dockerfile.runner
     image: clusterfuzz-gha-runner:local
     container_name: clusterfuzz-gha-runner
     restart: unless-stopped
-    # Host network so jobs can reach loopback services (Ollama :11434, OTLP :4318).
-    # Outbound OpenRouter also works with host networking.
+    # Host network so jobs can reach loopback services (Grok proxy :9120, Ollama :11434, OTLP :4318).
     network_mode: host
     env_file:
-      - runner.env
+      - env/runner.env
     environment:
       # Labels must include clusterfuzz-local for fuzz-pr-reusable.yml
       LABELS: ${LABELS:-self-hosted,linux,clusterfuzz-local}
@@ -30,6 +30,7 @@ services:
       CONFIGURED_ACTIONS_RUNNER_FILES_DIR: /runner/data
       DISABLE_AUTO_UPDATE: "true"
       DISABLE_AUTOMATIC_DEREGISTRATION: "true"
+      GROK_PROXY_API_KEY_FILE: /run/secrets/grok-proxy.key
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       # Prefer deploy/data (shared with ingest_build.sh defaults); override if your
@@ -39,5 +40,6 @@ services:
       # Expose this deploy/ tree so workflows can find scripts on the runner
       - .:/opt/clusterfuzz/deploy:ro
       - /tmp/runner:/tmp/runner
+      - /home/william/GrokServer/data/proxy.key:/run/secrets/grok-proxy.key:ro
     # Do NOT set working_dir here — entrypoint runs ./config.sh from /actions-runner.
     # Jobs use RUNNER_WORKDIR=/tmp/runner/work (host path must match for DinD).

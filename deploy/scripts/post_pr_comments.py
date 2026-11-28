@@ -32,6 +32,10 @@ if str(_SCRIPTS) not in sys.path:
 from asan_helpers import is_demo_boom_crash, parse_asan  # noqa: E402
 from llm_chat import provider_label  # noqa: E402
 
+# Shared with github_app_server.run_job safety-net.
+COMMENT_MARKER = "<!-- clusterfuzz-app-job -->"
+COMMENT_POSTED_MARKER = ".cf_comment_posted"
+
 
 def env(name: str, default: str | None = None) -> str | None:
     val = os.environ.get(name, default)
@@ -75,6 +79,16 @@ def truncate(text: str, limit: int = 3500) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 20] + "\n… (truncated) …\n"
+
+
+def harness_outcome_lines(log_text: str) -> list[str]:
+    """Per-harness headers from run_timed_atheris.sh / run_timed_fuzz.sh."""
+    out: list[str] = []
+    for line in (log_text or "").splitlines():
+        s = line.strip()
+        if s.startswith("=====") and "(exit " in s:
+            out.append(s)
+    return out
 
 
 def collect_crashes(artifact_dir: Path, limit: int) -> list[tuple[str, bytes]]:
@@ -182,6 +196,7 @@ def build_review_body(
         heading = "ClusterFuzz local — fuzz findings"
 
     parts = [
+        COMMENT_MARKER,
         f"## {heading}",
         "",
         f"Timed fuzz via **{source}** for `{repo}` PR #{pr_number}.",
@@ -190,17 +205,23 @@ def build_review_body(
 
     if smoke_demo and crashes:
         parts += [
-            "This matches the intentional `demo-target` / `BOOM` harness — "
+            "This matches the intentional `demo` / `BOOM` harness — "
             "**not** treated as a new regression for unrelated PR changes.",
             "",
         ]
 
     if not crashes:
-        # Skip / no-crash path: fuzz.log often holds the reason
+        # Skip / no-crash path: lead with every harness outcome, not only the first log line
+        # (geometry logs are long and otherwise hide later harnesses in <details>).
+        outcomes = harness_outcome_lines(log_text or log_excerpt)
         reason = (log_text or log_excerpt or "").strip().splitlines()
-        lead = reason[0] if reason else "No crash artifacts were collected in this run."
-        parts += [lead, ""]
-        if len(reason) > 1:
+        if outcomes:
+            parts.extend(outcomes)
+            parts.append("")
+        else:
+            lead = reason[0] if reason else "No crash artifacts were collected in this run."
+            parts += [lead, ""]
+        if reason:
             parts += [
                 "<details><summary>Details</summary>",
                 "",
@@ -342,6 +363,11 @@ def main() -> int:
     result = github_request("POST", url, token, payload)
     html = result.get("html_url") or result.get("id")
     print(f"Posted review: {html}")
+    try:
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        (artifact_dir / COMMENT_POSTED_MARKER).write_text("1\n", encoding="utf-8")
+    except OSError as exc:
+        print(f"warning: could not write comment marker: {exc}", file=sys.stderr)
     return 0
 
 

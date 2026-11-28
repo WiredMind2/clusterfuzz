@@ -128,6 +128,24 @@ else
   warn=1
 fi
 
+# OTLP collector (optional; farm stays OK if tetrazero-observability is down)
+OTEL_URL="${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4318}"
+OTEL_URL="${OTEL_URL%/}"
+if [[ "${OTEL_URL}" != */v1/traces ]]; then
+  OTEL_TRACES="${OTEL_URL}/v1/traces"
+else
+  OTEL_TRACES="${OTEL_URL}"
+fi
+otel_code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"resourceSpans":[]}' "${OTEL_TRACES}" 2>/dev/null || echo 000)"
+if [[ "${otel_code}" =~ ^2[0-9][0-9]$ ]]; then
+  log "OK   otlp: ${OTEL_TRACES} → HTTP ${otel_code}"
+else
+  log "WARN otlp: ${OTEL_TRACES} (HTTP ${otel_code}; optional)"
+  warn=1
+fi
+
 if [[ "${fail}" -ne 0 ]]; then
   log "RESULT: FAIL"
   exit 1

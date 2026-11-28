@@ -116,7 +116,7 @@ jobs:
             elif [[ -x fuzz/build.sh ]] || grep -Rsl 'LLVMFuzzerTestOneInput' \
                 --include='*.c' --include='*.cc' --include='*.cpp' . 2>/dev/null | head -1 | grep -q .; then
               ENGINE=libfuzzer
-            elif [[ -x deploy/demo-target/build.sh ]]; then
+            elif [[ -x deploy/demo/build.sh ]]; then
               ENGINE=libfuzzer
             else
               ENGINE=libfuzzer
@@ -148,18 +148,18 @@ jobs:
             echo "ZIP=${ZIP}" >> "$GITHUB_ENV"
             mapfile -t SRC < <(find fuzz -type f \( -name '*.cc' -o -name '*.cpp' -o -name '*.c' \) | head -5)
             echo "SOURCE_PATHS=${SRC[*]}" >> "$GITHUB_ENV"
-          elif [[ -x "${GITHUB_WORKSPACE}/deploy/demo-target/build.sh" ]]; then
-            "${GITHUB_WORKSPACE}/deploy/demo-target/build.sh" "${{ github.run_number }}"
-            echo "BINARY=${GITHUB_WORKSPACE}/deploy/demo-target/out/demo-fuzz" >> "$GITHUB_ENV"
-            echo "ZIP=$(ls -1 ${GITHUB_WORKSPACE}/deploy/demo-target/out/demo-fuzz-*.zip | tail -1)" >> "$GITHUB_ENV"
-            echo "SOURCE_PATHS=${GITHUB_WORKSPACE}/deploy/demo-target/demo_fuzz.cc" >> "$GITHUB_ENV"
-          elif [[ "${TARGET_ID}" == "clusterfuzz-demo" && -x "${DEPLOY}/demo-target/build.sh" ]]; then
-            OUT_DIR="${GITHUB_WORKSPACE}/out" "${DEPLOY}/demo-target/build.sh" "${{ github.run_number }}"
+          elif [[ -x "${GITHUB_WORKSPACE}/deploy/demo/build.sh" ]]; then
+            "${GITHUB_WORKSPACE}/deploy/demo/build.sh" "${{ github.run_number }}"
+            echo "BINARY=${GITHUB_WORKSPACE}/deploy/demo/out/demo-fuzz" >> "$GITHUB_ENV"
+            echo "ZIP=$(ls -1 ${GITHUB_WORKSPACE}/deploy/demo/out/demo-fuzz-*.zip | tail -1)" >> "$GITHUB_ENV"
+            echo "SOURCE_PATHS=${GITHUB_WORKSPACE}/deploy/demo/demo_fuzz.cc" >> "$GITHUB_ENV"
+          elif [[ "${TARGET_ID}" == "clusterfuzz" && -x "${DEPLOY}/demo/build.sh" ]]; then
+            OUT_DIR="${GITHUB_WORKSPACE}/out" "${DEPLOY}/demo/build.sh" "${{ github.run_number }}"
             echo "BINARY=${GITHUB_WORKSPACE}/out/demo-fuzz" >> "$GITHUB_ENV"
             echo "ZIP=$(ls -1 ${GITHUB_WORKSPACE}/out/demo-fuzz-*.zip | tail -1)" >> "$GITHUB_ENV"
-            echo "SOURCE_PATHS=${DEPLOY}/demo-target/demo_fuzz.cc" >> "$GITHUB_ENV"
+            echo "SOURCE_PATHS=${DEPLOY}/demo/demo_fuzz.cc" >> "$GITHUB_ENV"
           else
-            echo "error: no fuzz/build.sh (or demo-target) found — run cf_enable_repo.sh --scaffold" >&2
+            echo "error: no fuzz/build.sh (or deploy/demo) found — run cf_enable_repo.sh --scaffold" >&2
             exit 1
           fi
 

@@ -2,7 +2,7 @@
 
 End-to-end setup for the local Docker ClusterFuzz stack on this host. Host software requirement is **Docker (+ Compose)**; language runtimes and ClusterFuzz deps live inside images.
 
-Live status after bootstrap: [`../BOOTSTRAP_STATUS.md`](../BOOTSTRAP_STATUS.md) and [implemented.md](implemented.md).
+Live status after bootstrap: [`../status/BOOTSTRAP_STATUS.md`](../status/BOOTSTRAP_STATUS.md) and [implemented.md](implemented.md).
 
 ## Host prerequisites
 
@@ -19,18 +19,18 @@ No host-level Python 3.11, Java, or ClusterFuzz `install_deps` is required on th
 
 ### Ports (this host)
 
-Upstream local mode defaults to `:9000` (UI) / `:9008` (GCS). This deploy patches those to **`:9300` / `:9308`** (full block `9300–9309`) in the Docker image so Tetrazero can use `:9000`. If something else already listens on `:9300`, gunicorn will not start — free that port or change the remap script. Details: `deploy/BOOTSTRAP_STATUS.md`.
+Upstream local mode defaults to `:9000` (UI) / `:9008` (GCS). This deploy patches those to **`:9300` / `:9308`** (full block `9300–9309`) in the Docker image so Tetrazero can use `:9000`. If something else already listens on `:9300`, gunicorn will not start — free that port or change the remap script. Details: `deploy/status/BOOTSTRAP_STATUS.md`.
 
 ### Secrets you will need later
 
 | Secret | Used for |
 | --- | --- |
-| GitHub App ID + private key + webhook secret | Sourcery-style App ([github-app.md](github-app.md)); `github-app.env` |
+| GitHub App ID + private key + webhook secret | Sourcery-style App ([github-app.md](github-app.md)); `env/github-app.env` |
 | Host cloudflared | Already managed via TetrazeroDashboard for `fuzzing.tetrazero.com` → `:9310` |
 | GitHub PAT or registration token | Register `gha-runner` (optional Actions fallback) |
 | Token with `pull-requests: write` | Actions `post_pr_comments.py` when not using the App |
 
-Do **not** commit tokens. Use gitignored `deploy/github-app.env`, `deploy/runner.env`, `deploy/llm-worker.env`.
+Do **not** commit tokens. Use gitignored `deploy/env/github-app.env`, `deploy/env/runner.env`, `deploy/env/llm-worker.env`.
 
 ## Repository layout
 
@@ -49,17 +49,16 @@ clusterfuzz/
     docker-compose.github-app.yml   # cf-github-app only (host tunnel)
     docker-compose.runner.yml       # gha-runner override (Actions fallback)
     docker-compose.llm-worker.yml   # optional llm-fuzz-worker
-    Dockerfile.server|.bot|.runner|.github-app|.llm-worker
+    docker/                         # Dockerfile.server|.bot|.runner|.github-app|.llm-worker
+    env/                            # *.env.example + gitignored runtime env
+    github/
+      app/                          # deny list, manifest, private key
+      actions/                      # fuzz-pr-caller.yml.template
     patches/                        # local_butler_ports + bot copytree
     targets/                        # per-repo farm YAML registry
-    github-app/                     # deny list, manifest, private key
-    runner.env.example
-    github-app.env.example
-    GITHUB_RUNNER.md
-    BOOTSTRAP_STATUS.md
+    demo/
     scripts/                        # bootstrap, App, PR fuzz, LLM, enable
-    demo-target/
-    workflows/                      # fuzz-pr-caller*.yml.template
+    status/                         # BOOTSTRAP_STATUS.md
     tests/
     data -> ../data                 # symlink for runner/ingest
     docs/
@@ -89,23 +88,16 @@ Already present at **v2.35.0** in this workspace. Keep glue under `deploy/`.
 
 ```bash
 cd /home/william/Documents/clusterfuzz/deploy
-docker compose build          # cf-server (and bot via Dockerfile.bot dependency path)
+docker compose build          # cf-server (and bot via docker/Dockerfile.bot)
 ```
 
 | Dockerfile | Image |
 | --- | --- |
-| `deploy/Dockerfile.server` | `clusterfuzz-server:local` |
-| `deploy/Dockerfile.bot` | `clusterfuzz-bot:local` |
-| `deploy/Dockerfile.runner` | `clusterfuzz-gha-runner:local` |
+| `deploy/docker/Dockerfile.server` | `clusterfuzz-server:local` |
+| `deploy/docker/Dockerfile.bot` | `clusterfuzz-bot:local` |
+| `deploy/docker/Dockerfile.runner` | `clusterfuzz-gha-runner:local` |
 
-### Optional official base images
-
-```bash
-./deploy/scripts/build_upstream_images.sh
-# wraps: upstream/docker/build.sh ubuntu-24-04 --no-push
-```
-
-Not required for the butler server/bot images (they run `install_deps` themselves).
+Butler images bake their own deps via `install_deps`; no separate upstream base-image helper is required.
 
 ## 3. Bootstrap local server
 
@@ -115,7 +107,7 @@ First run (or full reset):
 ./deploy/scripts/bootstrap.sh
 ```
 
-This builds images, runs `butler.py run_server --bootstrap --storage-path /data` once, starts `cf-server` + `cf-bot`, probes `http://127.0.0.1:9300/`, and writes `deploy/BOOTSTRAP_STATUS.md`.
+This builds images, runs `butler.py run_server --bootstrap --storage-path /data` once, starts `cf-server` + `cf-bot`, probes `http://127.0.0.1:9300/`, and writes `deploy/status/BOOTSTRAP_STATUS.md`.
 
 **After bootstrap, do not pass `--bootstrap` on normal starts** — it resets data.
 
@@ -169,7 +161,7 @@ tail -f ../data/bot/clusterfuzz/bot/logs/bot.log
 ## 6. Demo target
 
 ```bash
-cd deploy/demo-target
+cd deploy/demo
 ./build.sh 1    # → out/demo-fuzz and out/demo-fuzz-*.zip
 ../scripts/ingest_build.sh   # into data/local_gcs (via deploy/data symlink)
 ```
@@ -178,18 +170,19 @@ cd deploy/demo-target
 
 ## 7. Register the self-hosted runner (Actions fallback)
 
-See `deploy/GITHUB_RUNNER.md`. Only needed if you use `cf_enable_repo.sh --with-actions`.
+See [github-integration.md](github-integration.md). Only needed if you use `cf_enable_repo.sh --with-actions`.
 
 ```bash
 cd deploy
-cp runner.env.example runner.env
+cp env/runner.env.example env/runner.env
 # edit REPO_URL + RUNNER_TOKEN or ACCESS_TOKEN
 
 # Prefer override alongside main stack:
-docker compose -f docker-compose.yml -f docker-compose.runner.yml --env-file runner.env up -d --build gha-runner
+docker compose -f docker-compose.yml -f docker-compose.runner.yml \
+  --env-file env/runner.env up -d --build gha-runner
 
 # Or runner-only:
-docker compose -f docker-compose.runner.yml --env-file runner.env up -d --build
+docker compose -f docker-compose.runner.yml --env-file env/runner.env up -d --build
 ```
 
 Labels default to `self-hosted`, `linux`, **`clusterfuzz-local`**.
@@ -216,7 +209,7 @@ CLUSTERFUZZ_DISPATCH_TOKEN=ghp_… \
   ./deploy/scripts/cf_enable_repo.sh WiredMind2/MyProject --with-actions
 ```
 
-That copies `fuzz-pr-caller.yml.template` → `.github/workflows/fuzz-pr.yml` and sets Actions vars. Do not leave App + thin workflow both enabled on the same repo.
+That copies `github/actions/fuzz-pr-caller.yml.template` → `.github/workflows/fuzz-pr.yml` and sets Actions vars. Do not leave App + thin workflow both enabled on the same repo.
 
 ## Config defaults (live)
 

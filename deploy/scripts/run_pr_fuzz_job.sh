@@ -6,10 +6,11 @@
 #   DEPLOY_DIR      — path to deploy/ (scripts)
 #   GITHUB_TOKEN    — installation access token
 #   GITHUB_REPOSITORY — owner/repo
-#   PR_NUMBER
+#   PR_NUMBER       — empty when ONBOARD=1
 #   GITHUB_SHA      — commit sha (for enqueue / logs)
 #
-# Optional: FUZZ_ENGINE (auto|atheris|libfuzzer), FUZZ_SECONDS, ARTIFACT_DIR,
+# Optional: ONBOARD=1 reviews the default branch (no PR delta gate),
+#           FUZZ_ENGINE (auto|atheris|libfuzzer), FUZZ_SECONDS, ARTIFACT_DIR,
 #           CLUSTERFUZZ_UI_URL, LOCAL_GCS_ROOT, SKIP_INGEST, LLM_*, etc.
 set -euo pipefail
 
@@ -23,31 +24,52 @@ LOCAL_GCS_ROOT="${LOCAL_GCS_ROOT:-/data/local_gcs}"
 LLM_FUZZ_ENABLED="${LLM_FUZZ_ENABLED:-1}"
 SKIP_INGEST="${SKIP_INGEST:-}"
 TARGET_ID="${TARGET_ID:-${GITHUB_REPOSITORY##*/}}"
+ONBOARD="${ONBOARD:-0}"
+PR_NUMBER="${PR_NUMBER:-}"
 
 cd "${REPO_ROOT}"
 mkdir -p "${ARTIFACT_DIR}"
 
+log() { echo "==> $*"; }
+
+# Reuse durable harnesses from the PR base (default branch). Do not restore
+# leftover stub files from the product branch.
+if [[ -n "${BASE_SHA:-}" ]]; then
+  python3 "${DEPLOY_DIR}/scripts/llm_scaffold_harness.py" \
+    --overlay-fuzz --repo-root "${REPO_ROOT}" \
+    --base "${BASE_SHA}" --head "${GITHUB_SHA:-HEAD}" || true
+fi
+
 # Apply deploy/targets/<id>.yaml defaults when present (env wins over YAML).
+# YAML is optional — missing config continues with auto defaults.
 if [[ -f "${DEPLOY_DIR}/scripts/load_target_config.py" ]]; then
-  while IFS= read -r line; do
+  _cfg_applied=0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    # Only accept valid shell KEY=value lines (ignore chatter / blank lines).
+    if [[ ! "${line}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+      continue
+    fi
     key="${line%%=*}"
     val="${line#*=}"
     if [[ -n "${key}" && -z "${!key:-}" ]]; then
       export "${key}=${val}"
+      _cfg_applied=1
     fi
   done < <(
     TARGET_ID="${TARGET_ID}" GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}" \
       DEPLOY_DIR="${DEPLOY_DIR}" \
-      python3 "${DEPLOY_DIR}/scripts/load_target_config.py" --export-env 2>/dev/null || true
+      python3 "${DEPLOY_DIR}/scripts/load_target_config.py" --export-env || true
   )
+  if [[ "${_cfg_applied}" -eq 0 ]]; then
+    log "no farm target YAML — continuing with auto defaults"
+  fi
   # Refresh locals that may have been set from YAML
   FUZZ_SECONDS="${FUZZ_SECONDS:-60}"
   FUZZ_ENGINE="${FUZZ_ENGINE:-auto}"
   CLUSTERFUZZ_UI_URL="${CLUSTERFUZZ_UI_URL:-http://127.0.0.1:9300}"
   LLM_FUZZ_ENABLED="${LLM_FUZZ_ENABLED:-1}"
+  unset _cfg_applied
 fi
-
-log() { echo "==> $*"; }
 
 post_skip() {
   local title="$1"
@@ -78,27 +100,67 @@ sys.exit(1)
 PY
   then
     log "skip: ${CFG} has enabled: false"
+    if [[ "${ONBOARD:-0}" == "1" ]]; then
+      log "onboard opt-out — no report issue"
+      exit 0
+    fi
     post_skip "ClusterFuzz local — skipped (repo config)" \
       "Skipped: repository has enabled: false in ${CFG}"
     exit 0
   fi
 fi
 
-# --- Diff-aware gating (skip when PR does not touch harness/demo sources) ---
+# --- Coverage map (YAML covers + AST imports) for selective delta ---
+COVERS_JSON="${ARTIFACT_DIR}/harness_covers.json"
+SELECTED_OUT="${ARTIFACT_DIR}/selected_harnesses.txt"
+: > "${SELECTED_OUT}"
+python3 "${DEPLOY_DIR}/scripts/harness_coverage.py" \
+  --repo-root "${REPO_ROOT}" \
+  --yaml-harnesses-json "${FUZZ_HARNESS_ENTRIES_JSON:-}" \
+  --out "${COVERS_JSON}" >/dev/null || true
+export FUZZ_COVERS_JSON="${COVERS_JSON}"
+
+# --- Diff-aware gating (harness paths, covers, or propose uncovered product) ---
 BASE_SHA="${BASE_SHA:-}"
-if [[ -n "${BASE_SHA}" && "${FUZZ_DELTA_FORCE:-0}" != "1" ]]; then
+PROPOSE_HARNESS=0
+if [[ "${ONBOARD:-0}" == "1" ]]; then
+  log "onboard mode — default branch, no pull-request delta gate"
+  if python3 "${DEPLOY_DIR}/scripts/llm_scaffold_harness.py" \
+      --check-bootstrap --repo-root "${REPO_ROOT}"; then
+    PROPOSE_HARNESS=1
+    log "onboard — bootstrap/improve harnesses"
+  fi
+elif [[ -n "${BASE_SHA}" && "${FUZZ_DELTA_FORCE:-0}" != "1" ]]; then
   set +e
   DELTA_OUT="$(python3 "${DEPLOY_DIR}/scripts/pr_fuzz_delta.py" \
-    --repo-root "${REPO_ROOT}" --base "${BASE_SHA}" --head "${GITHUB_SHA:-HEAD}" 2>&1)"
+    --repo-root "${REPO_ROOT}" --base "${BASE_SHA}" --head "${GITHUB_SHA:-HEAD}" \
+    --covers-json "${COVERS_JSON}" --selected-out "${SELECTED_OUT}" 2>&1)"
   DELTA_RC=$?
   set -e
   echo "${DELTA_OUT}"
   if [[ "${DELTA_RC}" -eq 2 ]]; then
-    log "skip: no fuzzable paths in PR diff"
-    post_skip "ClusterFuzz local — skipped (no fuzzable delta)" \
-      "Skipped timed fuzz: PR diff does not touch fuzz/, demo-target/, or *_fuzzer sources.
+    if python3 "${DEPLOY_DIR}/scripts/llm_scaffold_harness.py" \
+        --check-bootstrap --repo-root "${REPO_ROOT}"; then
+      PROPOSE_HARNESS=1
+      log "no fuzzable delta — bootstrap/improve harnesses (stubs or uncovered modules)"
+    else
+      log "skip: no fuzzable paths in PR diff"
+      post_skip "ClusterFuzz local — skipped (no fuzzable delta)" \
+        "Skipped timed fuzz: PR diff does not touch fuzz/, demo/, *_fuzzer sources, or harness-covered product paths.
 ${DELTA_OUT}"
-    exit 0
+      exit 0
+    fi
+  fi
+  if [[ "${DELTA_RC}" -eq 3 ]]; then
+    PROPOSE_HARNESS=1
+    log "uncovered product delta — will propose harness PR"
+  fi
+  if [[ "${DELTA_RC}" -eq 0 ]]; then
+    if python3 "${DEPLOY_DIR}/scripts/llm_scaffold_harness.py" \
+        --check-bootstrap --repo-root "${REPO_ROOT}"; then
+      PROPOSE_HARNESS=1
+      log "covered delta — still improving remaining stubs/uncovered modules"
+    fi
   fi
 fi
 
@@ -116,24 +178,106 @@ if [[ "${ENGINE}" == "auto" || -z "${ENGINE}" ]]; then
 fi
 log "FUZZ_ENGINE=${ENGINE}"
 
-# --- scaffold if needed ---
-if [[ "${ENGINE}" == "auto_scaffold" ]]; then
+# --- Propose durable harness PR (no ephemeral in-job scaffold on App path) ---
+if [[ "${PROPOSE_HARNESS}" -eq 1 || "${ENGINE}" == "auto_scaffold" ]]; then
   SCAFFOLD_ENGINE=atheris
-  if find . -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' \) 2>/dev/null | head -1 | grep -q .; then
-    SCAFFOLD_ENGINE=libfuzzer
-  elif find . -type f -name '*.py' 2>/dev/null | head -1 | grep -q .; then
-    SCAFFOLD_ENGINE=atheris
+  if ! find . -type f -name '*.py' 2>/dev/null | head -1 | grep -q .; then
+    if find . -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' \) 2>/dev/null | head -1 | grep -q .; then
+      SCAFFOLD_ENGINE=libfuzzer
+    fi
+  fi
+
+  if [[ "${HARNESS_PR_ENABLED:-1}" == "1" && -n "${GITHUB_TOKEN:-}" && -n "${GITHUB_REPOSITORY:-}" ]]; then
+    log "proposing harness PR via agent (${SCAFFOLD_ENGINE})"
+    set +e
+    PROPOSE_OUT="$(
+      LLM_FUZZ_ENABLED="${LLM_FUZZ_ENABLED}" \
+      BASE_SHA="${BASE_SHA:-}" \
+      GITHUB_SHA="${GITHUB_SHA:-HEAD}" \
+      python3 "${DEPLOY_DIR}/scripts/propose_harness.py" \
+        --engine "${SCAFFOLD_ENGINE}" \
+        --repo-root "${REPO_ROOT}" \
+        --out-dir "${ARTIFACT_DIR}/proposed_harness" \
+        --open-pr \
+        --repo "${GITHUB_REPOSITORY}" \
+        --token-env GITHUB_TOKEN \
+        --trigger-pr "${PR_NUMBER:-}" \
+        2>&1
+    )"
+    PROPOSE_RC=$?
+    set -e
+    echo "${PROPOSE_OUT}"
+    if [[ "${PROPOSE_RC}" -ne 0 ]]; then
+      echo "Harness setup failed." > "${ARTIFACT_DIR}/setup_note.txt"
+    fi
+    if [[ "${PROPOSE_RC}" -eq 0 ]]; then
+      proposed_fuzz="${ARTIFACT_DIR}/proposed_harness/fuzz"
+      proposed_ok=0
+      if [[ -d "${proposed_fuzz}" ]]; then
+        if find "${proposed_fuzz}" -type f -name '*_fuzzer.py' | grep -q .; then
+          proposed_ok=1
+        elif [[ -f "${proposed_fuzz}/target.cc" || -x "${proposed_fuzz}/build.sh" ]]; then
+          proposed_ok=1
+        fi
+      fi
+      if [[ "${proposed_ok}" -eq 1 ]]; then
+        log "copying proposed harness into PR checkout and continuing timed fuzz"
+        mkdir -p "${REPO_ROOT}/fuzz"
+        cp -a "${proposed_fuzz}/." "${REPO_ROOT}/fuzz/"
+        python3 -c "
+import sys
+from pathlib import Path
+sys.path.insert(0, '${DEPLOY_DIR}/scripts')
+from llm_scaffold_harness import stub_harness_rels
+for rel in stub_harness_rels(Path('.')):
+    Path(rel).unlink(missing_ok=True)
+" || true
+        python3 "${DEPLOY_DIR}/scripts/harness_coverage.py" \
+          --repo-root "${REPO_ROOT}" \
+          --yaml-harnesses-json "${FUZZ_HARNESS_ENTRIES_JSON:-}" \
+          --out "${COVERS_JSON}" >/dev/null || true
+        set +e
+        python3 "${DEPLOY_DIR}/scripts/pr_fuzz_delta.py" \
+          --repo-root "${REPO_ROOT}" --base "${BASE_SHA}" --head "${GITHUB_SHA:-HEAD}" \
+          --covers-json "${COVERS_JSON}" --selected-out "${SELECTED_OUT}" >/dev/null 2>&1
+        set -e
+        # Bootstrap/improve: fuzz every non-stub harness now in the checkout
+        # (reused + newly proposed), not only the original PR delta.
+        find fuzz -type f -name '*_fuzzer.py' | sort > "${SELECTED_OUT}" || true
+        ENGINE="${SCAFFOLD_ENGINE}"
+        log "FUZZ_ENGINE=${ENGINE} (proposed harness)"
+      else
+        post_skip "ClusterFuzz local — harness proposal empty" \
+          "Harness PR step succeeded but no fuzz/*_fuzzer.py was written. Timed fuzz skipped.
+${PROPOSE_OUT}"
+        exit 0
+      fi
+    else
+      if find fuzz -type f -name '*_fuzzer.py' 2>/dev/null | grep -q . \
+        || [[ -s "${SELECTED_OUT:-}" ]]; then
+        log "proposal failed; continuing timed fuzz with existing harnesses"
+        ENGINE="${SCAFFOLD_ENGINE}"
+      else
+        post_skip "ClusterFuzz local — harness proposal failed" \
+          "Could not propose a durable harness PR (smoke failed or API error). Timed fuzz skipped.
+${PROPOSE_OUT}"
+        exit 0
+      fi
+    fi
+  elif [[ "${ENGINE}" == "auto_scaffold" && "${HARNESS_PR_ENABLED:-1}" != "1" ]]; then
+    log "scaffolding ${SCAFFOLD_ENGINE} harness locally (HARNESS_PR_ENABLED=0)"
+    LLM_FUZZ_ENABLED="${LLM_FUZZ_ENABLED}" \
+      BASE_SHA="${BASE_SHA:-}" GITHUB_SHA="${GITHUB_SHA:-HEAD}" \
+      python3 "${DEPLOY_DIR}/scripts/llm_scaffold_harness.py" \
+        --engine "${SCAFFOLD_ENGINE}" --out-dir "${REPO_ROOT}" --repo-root "${REPO_ROOT}" \
+        --allow-stub || true
+    ENGINE="${SCAFFOLD_ENGINE}"
   else
-    log "no harness and no obvious language — posting skip comment"
+    log "no harness and cannot open PR — posting skip"
     post_skip "ClusterFuzz local — skipped (no harness)" \
-      "No fuzz harness and no scaffoldable sources detected."
+      "No fuzz harness found and harness PR open is disabled or token missing."
     exit 0
   fi
-  log "scaffolding ${SCAFFOLD_ENGINE} harness (fail-open)"
-  LLM_FUZZ_ENABLED="${LLM_FUZZ_ENABLED}" \
-    python3 "${DEPLOY_DIR}/scripts/llm_scaffold_harness.py" \
-      --engine "${SCAFFOLD_ENGINE}" --out-dir fuzz --repo-root "${REPO_ROOT}" || true
-  ENGINE="${SCAFFOLD_ENGINE}"
 fi
 
 export FUZZ_ENGINE="${ENGINE}"
@@ -154,12 +298,12 @@ if [[ "${ENGINE}" == "libfuzzer" ]]; then
     ZIP="$(ls -1 "${REPO_ROOT}/fuzz/out"/*-[0-9]*.zip 2>/dev/null | tail -1 || true)"
     mapfile -t SRC < <(find fuzz -type f \( -name '*.cc' -o -name '*.cpp' -o -name '*.c' \) | head -5)
     SOURCE_PATHS="${SRC[*]:-}"
-  elif [[ -x "${DEPLOY_DIR}/demo-target/build.sh" && "${TARGET_ID}" == "clusterfuzz" ]]; then
+  elif [[ -x "${DEPLOY_DIR}/demo/build.sh" && "${TARGET_ID}" == "clusterfuzz" ]]; then
     USED_DEMO=1
-    OUT_DIR="${REPO_ROOT}/out" "${DEPLOY_DIR}/demo-target/build.sh" "${PR_NUMBER:-0}"
+    OUT_DIR="${REPO_ROOT}/out" "${DEPLOY_DIR}/demo/build.sh" "${PR_NUMBER:-0}"
     BINARY="${REPO_ROOT}/out/demo-fuzz"
     ZIP="$(ls -1 "${REPO_ROOT}/out"/demo-fuzz-*.zip 2>/dev/null | tail -1 || true)"
-    SOURCE_PATHS="${DEPLOY_DIR}/demo-target/demo_fuzz.cc"
+    SOURCE_PATHS="${DEPLOY_DIR}/demo/demo_fuzz.cc"
   else
     log "no fuzz/build.sh — skip with comment"
     post_skip "ClusterFuzz local — skipped (no build)" \
@@ -198,13 +342,46 @@ elif [[ "${ENGINE}" == "atheris" ]]; then
     python -m pip install -e . || true
   fi
   export PYTHON="${REPO_ROOT}/.venv-fuzz/bin/python"
-  mapfile -t HARNESSES < <(find fuzz -type f -name '*_fuzzer.py' | sort)
+  HARNESSES=()
+  if [[ -s "${SELECTED_OUT:-}" ]]; then
+    mapfile -t HARNESSES < "${SELECTED_OUT}"
+  elif [[ -n "${FUZZ_HARNESSES:-}" ]]; then
+    IFS=',' read -r -a HARNESSES <<< "${FUZZ_HARNESSES}"
+  fi
+  # Drop empties / missing files; fall back to find
+  _filtered=()
+  for h in "${HARNESSES[@]:-}"; do
+    h="${h#"${h%%[![:space:]]*}"}"
+    h="${h%"${h##*[![:space:]]}"}"
+    [[ -z "${h}" ]] && continue
+    [[ -f "${h}" ]] && _filtered+=("${h}")
+  done
+  HARNESSES=("${_filtered[@]:-}")
+  unset _filtered
+  if [[ ${#HARNESSES[@]} -eq 0 ]]; then
+    mapfile -t HARNESSES < <(find fuzz -type f -name '*_fuzzer.py' | sort)
+  fi
+  if [[ ${#HARNESSES[@]} -gt 0 ]]; then
+    mapfile -t HARNESSES < <(
+      printf '%s\n' "${HARNESSES[@]}" | python3 -c "
+import sys
+from pathlib import Path
+sys.path.insert(0, '${DEPLOY_DIR}/scripts')
+from harness_coverage import harness_file_is_stub
+for line in sys.stdin:
+    p = line.strip()
+    if p and Path(p).is_file() and not harness_file_is_stub(Path(p)):
+        print(p)
+"
+    )
+  fi
   if [[ ${#HARNESSES[@]} -eq 0 ]]; then
     log "no Atheris harnesses — skip"
     post_skip "ClusterFuzz local — skipped (no harness)" \
       "No fuzz/*_fuzzer.py found."
     exit 0
   fi
+  log "selected harnesses: ${HARNESSES[*]}"
   SOURCE_PATHS="${HARNESSES[*]}"
   if [[ "${LLM_FUZZ_ENABLED}" == "1" ]]; then
     # shellcheck disable=SC2086
@@ -247,7 +424,16 @@ elif [[ "${LLM_FUZZ_ENABLED}" == "1" ]]; then
 fi
 
 export GITHUB_TOKEN GITHUB_REPOSITORY PR_NUMBER ARTIFACT_DIR CLUSTERFUZZ_UI_URL FUZZ_ENGINE
-python3 "${DEPLOY_DIR}/scripts/post_pr_comments.py"
+export ONBOARD SMOKE_DEMO
+REVIEW_CMD=(python3 "${DEPLOY_DIR}/scripts/llm_repo_review.py"
+  --repo-root "${REPO_ROOT}" --artifact-dir "${ARTIFACT_DIR}")
+if [[ "${ONBOARD}" == "1" ]]; then
+  REVIEW_CMD+=(--tree)
+else
+  REVIEW_CMD+=(--base "${BASE_SHA:-}" --head "${GITHUB_SHA:-HEAD}")
+fi
+"${REVIEW_CMD[@]}" || true
+python3 "${DEPLOY_DIR}/scripts/publish_findings.py"
 
 if [[ "${LLM_FUZZ_BG_ENABLED:-0}" == "1" && "${SMOKE_DEMO}" != "1" ]]; then
   export GITHUB_SHA="${GITHUB_SHA:-}"

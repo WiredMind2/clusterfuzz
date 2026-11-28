@@ -9,6 +9,9 @@ Env:
   LLM_FUZZ_BG_MAX_SEEDS  — default 128
   LLM_FUZZ_POLL_S        — poll interval (default 15)
   LLM_FUZZ_DEPLOY_DIR    — path to deploy/ (default: parent of this script)
+  LLM_FUZZ_MERGED_GRACE_S — still comment if PR merged within this many
+                          seconds (default 86400 / 24h); closed-without-merge
+                          is always dropped
   GITHUB_TOKEN           — for PR status check + follow-up comments
   LOCAL_GCS_ROOT         — for ingest (default /data/local_gcs)
   Same LLM_FUZZ_* as prepare/triage
@@ -24,6 +27,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -71,14 +75,29 @@ def github_request(method: str, url: str, token: str, body: dict | None = None) 
         return None
 
 
-def pr_is_open(repo: str, pr: int, token: str | None) -> bool:
+def pr_allows_comment(repo: str, pr: int, token: str | None) -> bool:
+    """True for open PRs, or PRs merged within LLM_FUZZ_MERGED_GRACE_S."""
     if not token:
         return True  # proceed; posting may fail later
     api = (env("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
     result = github_request("GET", f"{api}/repos/{repo}/pulls/{pr}", token)
     if result is None:
         return True
-    return result.get("state") == "open"
+    if result.get("state") == "open":
+        return True
+    if not result.get("merged"):
+        return False
+    merged_at_raw = result.get("merged_at")
+    if not merged_at_raw:
+        return False
+    try:
+        merged_at = datetime.fromisoformat(str(merged_at_raw).replace("Z", "+00:00"))
+    except ValueError:
+        log(f"unparseable merged_at={merged_at_raw!r} for {repo}#{pr}")
+        return True  # fail-open
+    grace_s = float(env("LLM_FUZZ_MERGED_GRACE_S") or "86400")
+    age = (datetime.now(timezone.utc) - merged_at).total_seconds()
+    return age <= grace_s
 
 
 def claim_job(path: Path) -> Path | None:
@@ -120,8 +139,8 @@ def process_job(job_path: Path) -> bool:
     ingest = deploy / "scripts" / "ingest_build.sh"
     post = deploy / "scripts" / "post_pr_comments.py"
 
-    if not pr_is_open(repo, pr, token):
-        log(f"PR {repo}#{pr} not open — drop job")
+    if not pr_allows_comment(repo, pr, token):
+        log(f"PR {repo}#{pr} closed (not recently merged) — drop job")
         return True
 
     binary = job.get("binary") or ""
@@ -144,7 +163,7 @@ def process_job(job_path: Path) -> bool:
     source_paths = [p for p in (job.get("source_paths") or []) if p]
     if not source_paths:
         # Demo default
-        demo = deploy / "demo-target" / "demo_fuzz.cc"
+        demo = deploy / "demo" / "demo_fuzz.cc"
         if demo.is_file():
             source_paths = [str(demo)]
 

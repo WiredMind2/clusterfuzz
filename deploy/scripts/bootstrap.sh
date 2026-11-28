@@ -7,7 +7,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DEPLOY="${ROOT}/deploy"
 DATA="${ROOT}/data"
 COMPOSE=(docker compose -f "${DEPLOY}/docker-compose.yml")
-STATUS_FILE="${DEPLOY}/BOOTSTRAP_STATUS.md"
+STATUS_FILE="${DEPLOY}/status/BOOTSTRAP_STATUS.md"
 BOOTSTRAP_WAIT_SECS="${BOOTSTRAP_WAIT_SECS:-900}"
 
 log() { printf '%s\n' "$*"; }
@@ -53,7 +53,7 @@ log "==> Building cf-server image (install_deps; can take 20–60+ minutes)..."
   || fail_status "docker compose build cf-server failed"
 
 log "==> Building cf-bot image (FROM clusterfuzz-server:local)..."
-docker build -t clusterfuzz-bot:local -f "${DEPLOY}/Dockerfile.bot" "${ROOT}" \
+docker build -t clusterfuzz-bot:local -f "${DEPLOY}/docker/Dockerfile.bot" "${ROOT}" \
   || fail_status "docker build cf-bot failed"
 
 log "==> Stopping any previous stack / leftover bootstrap container..."

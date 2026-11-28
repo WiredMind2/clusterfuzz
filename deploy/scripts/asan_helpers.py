@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 
@@ -62,13 +63,50 @@ def parse_asan(log_text: str) -> AsanInfo:
     return info
 
 
+_PY_FRAME_RE = re.compile(r'File "([^"]+)", line (\d+), in (\S+)')
+_PY_EXC_RE = re.compile(
+    r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)): ",
+    re.MULTILINE,
+)
+_LIBRARY_FRAME = ("site-packages", "atheris", "/usr/lib", "lib/python")
+
+
+def crash_signature(log_text: str) -> str:
+    """Stable 12-hex token from the ASan summary or Python exception plus top in-repo frame."""
+    info = parse_asan(log_text or "")
+    summary = (info.summary or info.bug_type or "").strip()
+    frame = ""
+    if info.frame_file or info.frame_func:
+        frame = f"{info.frame_file}:{info.frame_func}"
+    if not summary:
+        summary, py_frame = _python_signature_parts(log_text or "")
+        frame = frame or py_frame
+    raw = f"{summary}|{frame}".strip("|") or "unknown"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _python_signature_parts(log_text: str) -> tuple[str, str]:
+    exc = ""
+    matches = list(_PY_EXC_RE.finditer(log_text))
+    if matches:
+        exc = matches[-1].group(1)
+    frame = ""
+    for match in _PY_FRAME_RE.finditer(log_text):
+        path = match.group(1).replace("\\", "/")
+        low = path.lower()
+        if any(part in low for part in _LIBRARY_FRAME):
+            continue
+        frame = f"{path}:{match.group(3)}"
+    return exc, frame
+
+
 def is_demo_boom_crash(data: bytes) -> bool:
     return data == b"BOOM" or data.startswith(b"BOOM")
 
 
 def is_demo_target_path(path: str) -> bool:
     p = path.replace("\\", "/")
-    return "demo-target/" in p or p.endswith("demo_fuzz.cc") or "demo-fuzz" in p
+    return "demo/" in p or p.endswith("demo_fuzz.cc") or "demo-fuzz" in p
 
 
 def triage_mentions_unknown_symbols(markdown: str, allowed: set[str]) -> bool:

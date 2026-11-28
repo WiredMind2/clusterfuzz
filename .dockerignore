@@ -4,7 +4,8 @@
 **/.venv
 data
 deploy/docs
-deploy/demo-target
+deploy/demo
+deploy/status
 upstream/.git
 upstream/docs
 **/*.pyc

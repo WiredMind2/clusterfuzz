@@ -1,7 +1,7 @@
 # Build the demo libFuzzer target inside Docker (clang + ASan + libFuzzer).
 # Usage:
-#   docker build -t clusterfuzz-demo-target -f deploy/demo-target/Dockerfile deploy/demo-target
-#   docker run --rm -v "$PWD/deploy/demo-target/out:/out" clusterfuzz-demo-target
+#   docker build -t clusterfuzz-demo -f deploy/demo/Dockerfile deploy/demo
+#   docker run --rm -v "$PWD/deploy/demo/out:/out" clusterfuzz-demo
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive

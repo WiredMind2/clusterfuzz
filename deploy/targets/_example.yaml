@@ -6,12 +6,15 @@ github: OWNER/REPO
 engine: atheris # atheris | libfuzzer
 fuzz_seconds: 60
 harnesses:
-  - fuzz/example_fuzzer.py
+  - path: fuzz/example_fuzzer.py
+    covers:
+      - src/**
+      - shared/**
 ui_url: http://127.0.0.1:9300
 notes: Enabled via central repository_dispatch to WiredMind2/clusterfuzz (see docs/multi-repo.md)
 llm:
   enabled: true
-  provider: ollama  # or openrouter (set OPENROUTER_API_KEY in runner/app env)
+  provider: ollama  # or grok (tetrazero proxy :9120) or openrouter
   model: Qwen2.5-Coder:1.5b
   base_url: http://127.0.0.1:11434
   background: true

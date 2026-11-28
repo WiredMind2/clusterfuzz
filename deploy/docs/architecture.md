@@ -42,7 +42,7 @@ flowchart TB
 | `gha-runner` | Override `docker-compose.runner.yml` | Self-hosted CI worker (**Actions fallback** only) |
 | Shared volume | Host `data/` → `/data` (`deploy/data` → `../data` symlink) | Filesystem GCS at `/data/local_gcs` |
 
-Optional: a one-shot **demo builder** (or script under `deploy/demo-target/`) produces a revisioned zip and drops it into `local_gcs` so continuous bots have something to fuzz before a real repo is wired.
+Optional: a one-shot **demo builder** (or script under `deploy/demo/`) produces a revisioned zip and drops it into `local_gcs` so continuous bots have something to fuzz before a real repo is wired.
 
 ## Data flows
 
@@ -93,14 +93,14 @@ sequenceDiagram
 | --- | --- | --- |
 | Local server / bot (`butler.py run_server`, `run_bot`) | Yes | Dockerfiles + compose wrap entrypoints |
 | Filesystem “GCS” | Yes (`local_gcs` / `--storage-path`) | Bind-mount under `data/` |
-| Official base images (`docker/`, `./build.sh`) | Yes | `build_upstream_images.sh` invokes them |
+| Official base images (`docker/`, `./build.sh`) | Yes | Not required for butler images (bake deps) |
 | App Engine / Firebase / real GCS / Datastore / Pub/Sub / BQ | Production only — **not used** | — |
 | GitHub App PR path | No | `cf-github-app` + host cloudflared + `run_pr_fuzz_job.sh` |
-| Actions fallback | No | `gha-runner` + caller templates + farm reusable/dispatch |
+| Actions fallback | No | `gha-runner` + `github/actions/` caller + farm reusable/dispatch |
 | Timed PR fuzz / ingest | No | `scripts/run_timed_fuzz.sh`, `scripts/ingest_build.sh` |
 | PR review comments | No | `scripts/post_pr_comments.py` |
-| Demo C++ overflow target | No | `demo-target/` |
-| Host ops docs | Partial (upstream local-instance docs) | This `docs/` tree + `GITHUB_RUNNER.md` |
+| Demo C++ overflow target | No | `demo/` |
+| Host ops docs | Partial (upstream local-instance docs) | This `docs/` tree |
 
 ## Storage layout (conceptual)
 
@@ -119,7 +119,7 @@ On this host the shared root is repo-root **`data/`** (compose `../data:/data`; 
 | `127.0.0.1:9308` | Local GCS emulator / uploads (remapped from 9008) |
 | `127.0.0.1:9310` | GitHub App webhook listener (behind host cloudflared) |
 
-`cf-server` and `cf-bot` **must** share the host network namespace so DATASTORE/PUBSUB/GCS emulator hosts on localhost resolve. Host port conflicts (e.g. another app on `:9300`) block startup — see `BOOTSTRAP_STATUS.md` and [operations.md](operations.md).
+`cf-server` and `cf-bot` **must** share the host network namespace so DATASTORE/PUBSUB/GCS emulator hosts on localhost resolve. Host port conflicts (e.g. another app on `:9300`) block startup — see `status/BOOTSTRAP_STATUS.md` and [operations.md](operations.md).
 
 ## Scaling model
 

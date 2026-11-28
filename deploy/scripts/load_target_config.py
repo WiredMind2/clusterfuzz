@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -31,14 +32,50 @@ def slug_from_repo(repo: str) -> str:
     return re.sub(r"[^a-z0-9-]", "-", name)
 
 
+def _parse_scalar(rest: str) -> Any:
+    if rest.lower() in ("true", "yes"):
+        return True
+    if rest.lower() in ("false", "no"):
+        return False
+    if re.fullmatch(r"-?\d+", rest):
+        return int(rest)
+    return rest.strip("'\"")
+
+
 def _parse_simple_yaml(text: str) -> dict[str, Any]:
-    """Parse the small subset used by targets/*.yaml."""
+    """Parse targets/*.yaml subset: scalars, maps, lists, list-of-maps with nested lists.
+
+    Supports::
+
+        harnesses:
+          - path: fuzz/a_fuzzer.py
+            covers:
+              - shared/security.py
+          - fuzz/b_fuzzer.py
+    """
     root: dict[str, Any] = {}
-    # stack entries: (indent, dict)
+
+    # Active dict-key that is a list (e.g. harnesses), and its indent.
+    list_key: str | None = None
+    list_key_indent = -1
+    list_parent: dict[str, Any] | None = None
+
+    # Current mapping element inside that list (from "- path: ...").
+    item: dict[str, Any] | None = None
+    item_indent = -1
+
+    # Nested list key inside the current item (e.g. covers).
+    nested_list_key: str | None = None
+    nested_list_indent = -1
+
+    # Stack of (indent, dict) for nested maps like llm:
     stack: list[tuple[int, dict[str, Any]]] = [(-1, root)]
-    # When we see `key:` with no value, wait for list items or nested keys.
-    pending_key: str | None = None
-    pending_indent = -1
+
+    def ensure_list(parent: dict[str, Any], key: str) -> list[Any]:
+        cur = parent.get(key)
+        if not isinstance(cur, list):
+            parent[key] = []
+        return parent[key]  # type: ignore[return-value]
 
     for raw in text.splitlines():
         if not raw.strip() or raw.lstrip().startswith("#"):
@@ -47,15 +84,40 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
         line = raw.strip()
 
         if line.startswith("- "):
-            if pending_key is None:
+            body = line[2:].strip()
+
+            # Nested scalar list under item key (covers:)
+            if (
+                item is not None
+                and nested_list_key is not None
+                and indent > item_indent
+            ):
+                ensure_list(item, nested_list_key).append(body.strip("'\""))
                 continue
-            # Parent dict is the one that owns pending_key at pending_indent.
-            while len(stack) > 1 and stack[-1][0] >= pending_indent:
-                stack.pop()
-            parent = stack[-1][1]
-            if not isinstance(parent.get(pending_key), list):
-                parent[pending_key] = []
-            parent[pending_key].append(line[2:].strip().strip("'\""))
+
+            # New element of the active top-level list
+            if list_key is None or list_parent is None or indent <= list_key_indent:
+                continue
+
+            nested_list_key = None
+            if ":" in body:
+                k, _, rest = body.partition(":")
+                k = k.strip()
+                rest = rest.strip()
+                new_item: dict[str, Any] = {}
+                if rest == "":
+                    new_item[k] = []
+                    nested_list_key = k
+                    nested_list_indent = indent
+                else:
+                    new_item[k] = _parse_scalar(rest)
+                ensure_list(list_parent, list_key).append(new_item)
+                item = new_item
+                item_indent = indent
+            else:
+                ensure_list(list_parent, list_key).append(body.strip("'\""))
+                item = None
+                item_indent = -1
             continue
 
         if ":" not in line:
@@ -64,27 +126,46 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
         key = key.strip()
         rest = rest.strip()
 
+        # Field on current list-item mapping
+        if item is not None and indent > item_indent:
+            if rest == "":
+                item[key] = []
+                nested_list_key = key
+                nested_list_indent = indent
+            else:
+                item[key] = _parse_scalar(rest)
+                if nested_list_key and indent <= nested_list_indent:
+                    nested_list_key = None
+            continue
+
+        # Pop nested maps when indent goes back
         while len(stack) > 1 and indent <= stack[-1][0]:
             stack.pop()
         parent = stack[-1][1]
 
+        # Leaving the list context
+        if list_key is not None and indent <= list_key_indent:
+            list_key = None
+            list_parent = None
+            item = None
+
         if rest == "":
-            pending_key = key
-            pending_indent = indent
-            # Placeholder; replaced by list or nested dict on following lines.
+            # Could be nested map (llm:) or a list key (harnesses:)
+            # Peek: we don't know yet; start as empty dict, convert on first "- ".
             parent[key] = {}
             stack.append((indent, parent[key]))
+            list_key = key
+            list_key_indent = indent
+            list_parent = parent
+            item = None
+            nested_list_key = None
             continue
 
-        pending_key = None
-        if rest.lower() in ("true", "yes"):
-            parent[key] = True
-        elif rest.lower() in ("false", "no"):
-            parent[key] = False
-        elif re.fullmatch(r"-?\d+", rest):
-            parent[key] = int(rest)
-        else:
-            parent[key] = rest.strip("'\"")
+        list_key = None
+        list_parent = None
+        item = None
+        nested_list_key = None
+        parent[key] = _parse_scalar(rest)
 
     return root
 
@@ -162,7 +243,17 @@ def apply_target_to_environ(cfg: dict[str, Any], environ: dict[str, str] | None 
 
     harnesses = cfg.get("harnesses")
     if isinstance(harnesses, list) and harnesses:
-        set_if_empty("FUZZ_HARNESSES", ",".join(str(h) for h in harnesses))
+        # Import locally to avoid circular imports at module load for tests.
+        from harness_coverage import parse_harness_entries
+
+        entries = parse_harness_entries(harnesses)
+        paths = [e["path"] for e in entries if e.get("path")]
+        if paths:
+            set_if_empty("FUZZ_HARNESSES", ",".join(paths))
+        # Full structured entries for coverage map (YAML covers).
+        import json
+
+        set_if_empty("FUZZ_HARNESS_ENTRIES_JSON", json.dumps(entries))
 
     return env
 
@@ -180,7 +271,14 @@ def main() -> int:
 
     cfg = find_target(target_id=args.target_id or None, github_repo=args.repo or None)
     if not cfg:
-        print("no target config matched", flush=True)
+        # targets/*.yaml is optional: never pollute --export-env stdout (bash KEY=value).
+        tid = args.target_id or "(none)"
+        repo = args.repo or "(none)"
+        print(
+            f"no target config for TARGET_ID={tid} repo={repo} — using defaults",
+            file=sys.stderr,
+            flush=True,
+        )
         return 0
     if args.json:
         print(json.dumps(cfg, indent=2))

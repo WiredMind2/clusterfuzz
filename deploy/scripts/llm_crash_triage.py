@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LLM crash triage via Ollama or OpenRouter (fail-open), grounded in ASan + source.
+"""LLM crash triage via Ollama, OpenRouter, or tetrazero Grok (fail-open), grounded in ASan + source.
 
 Reads ARTIFACT_DIR/crashes/* and fuzz.log, writes ARTIFACT_DIR/triage.md.
 Skips on SMOKE_DEMO / SKIP_LLM_TRIAGE. Falls back to structured ASan fields
@@ -7,7 +7,7 @@ when the model invents symbols or fails.
 
 Env:
   LLM_FUZZ_ENABLED, LLM_FUZZ_PROVIDER, LLM_FUZZ_BASE_URL, LLM_FUZZ_MODEL,
-  LLM_FUZZ_TIMEOUT_S, OPENROUTER_API_KEY
+  LLM_FUZZ_TIMEOUT_S, OPENROUTER_API_KEY, GROK_PROXY_API_KEY, GROK_PROXY_API_KEY_FILE
   ARTIFACT_DIR, TARGET_ID, SOURCE_PATHS (space-separated harness sources)
   LLM_TRIAGE_ENABLED, SKIP_LLM_TRIAGE, SMOKE_DEMO
 """
@@ -126,7 +126,7 @@ def main() -> int:
         info = parse_asan(log_text)
         out_path.write_text(
             "## Expected demo smoke\n\n"
-            "This crash matches the intentional `demo-target` / `BOOM` harness "
+            "This crash matches the intentional `demo` / `BOOM` harness "
             f"({info.bug_type or 'asan'} at {info.display_frame()}). "
             "Not treated as a new PR regression.\n",
             encoding="utf-8",

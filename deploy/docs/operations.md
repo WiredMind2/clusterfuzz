@@ -2,7 +2,7 @@
 
 Day-2 operations for the local Docker ClusterFuzz stack.
 
-Bootstrap / verification snapshot: [`../BOOTSTRAP_STATUS.md`](../BOOTSTRAP_STATUS.md).
+Bootstrap / verification snapshot: [`../status/BOOTSTRAP_STATUS.md`](../status/BOOTSTRAP_STATUS.md).
 
 ## Start / stop
 
@@ -16,13 +16,15 @@ docker compose up -d
 
 # Preferred PR path: GitHub App (host cloudflared already routes fuzzing.tetrazero.com)
 docker compose -f docker-compose.yml -f docker-compose.github-app.yml \
-  --env-file github-app.env up -d cf-github-app
+  --env-file env/github-app.env up -d cf-github-app
 
 # Optional LLM background worker
-docker compose -f docker-compose.yml -f docker-compose.llm-worker.yml up -d llm-fuzz-worker
+docker compose -f docker-compose.yml -f docker-compose.llm-worker.yml \
+  --env-file env/llm-worker.env up -d llm-fuzz-worker
 
-# Actions fallback runner (needs runner.env)
-docker compose -f docker-compose.yml -f docker-compose.runner.yml --env-file runner.env up -d gha-runner
+# Actions fallback runner (needs env/runner.env)
+docker compose -f docker-compose.yml -f docker-compose.runner.yml \
+  --env-file env/runner.env up -d gha-runner
 
 # Stop farm (data/ retained)
 docker compose stop
@@ -37,9 +39,8 @@ docker compose down
 ### Upgrade
 
 1. `cd upstream && git fetch && git checkout <new-tag>`
-2. Optional: `./deploy/scripts/build_upstream_images.sh`
-3. `cd deploy && docker compose build && docker compose up -d`
-4. Smoke-test `http://127.0.0.1:9300/` and `bot.log`
+2. `cd deploy && docker compose build && docker compose up -d`
+3. Smoke-test `http://127.0.0.1:9300/` and `bot.log`
 
 Pin the upstream tag in [implemented.md](implemented.md) when you change it.
 
@@ -58,6 +59,43 @@ If another process already owns `:9300` (CF UI after remap), ClusterFuzz will fa
 docker stop tetrazerodashboard-dashboard-1   # example from this host
 cd deploy && docker compose up -d
 ```
+
+### TetrazeroDashboard registration
+
+Host cloudflared (Tetrazero) already routes:
+
+```yaml
+- hostname: fuzzing.tetrazero.com
+  service: http://127.0.0.1:9310
+```
+
+Optional `services.yaml` entry for the dashboard:
+
+```yaml
+clusterfuzz:
+  label: ClusterFuzz (local)
+  path: /home/william/Documents/clusterfuzz/deploy
+  compose_files: [docker-compose.yml]
+  autostart: false
+  port: 9300
+  group: infrastructure
+  notes: >-
+    UI :9300 local-only. Webhooks 127.0.0.1:9310 via fuzzing.tetrazero.com
+    (explicit cloudflared ingress). Do not start compose cloudflared.
+```
+
+### Observability / OTLP
+
+PR fuzz jobs (GitHub App and Actions) emit one fail-open OTLP/HTTP span (`pr_fuzz_job`) via `scripts/report_fuzz_otel.py` to the shared **tetrazero-observability** collector on this host.
+
+| Piece | Value |
+| --- | --- |
+| Endpoint | `http://127.0.0.1:4318` (`OTEL_EXPORTER_OTLP_ENDPOINT`) |
+| Service name | `clusterfuzz-pr-fuzz` |
+| Kibana | `http://127.0.0.1:5601` or `https://observability.tetrazero.com` |
+| Disable | `OTEL_DISABLED=1` |
+
+Span attributes: `repo`, `pr`, `engine`, `target_id`, `crash_count`, `fuzz_seconds`. Search Kibana Discover for `service.name: clusterfuzz-pr-fuzz` or transaction `pr_fuzz_job`. Collector down or unset endpoint never fails the fuzz job. Continuous `cf-server`/`cf-bot` are not instrumented (no Stackdriver replacement for the farm itself).
 
 ## Logs
 
@@ -78,6 +116,14 @@ tail -f /home/william/Documents/clusterfuzz/data/bot/clusterfuzz/bot/logs/bot.lo
 ```
 
 Harmless until jobs exist: `Failed to get any fuzzing tasks`.
+
+The bot log can grow large (hundreds of MB). Rotate periodically:
+
+```bash
+# Via cf-bot container (file is often root-owned on the host)
+docker exec clusterfuzz-cf-bot truncate -s 0 /data/bot/clusterfuzz/bot/logs/bot.log
+# or: docker exec … sh -c ': > /data/bot/clusterfuzz/bot/logs/bot.log'
+```
 
 ### GitHub Actions
 
@@ -101,12 +147,12 @@ cd /home/william/Documents/clusterfuzz/deploy
 ### Demo path
 
 ```bash
-cd /home/william/Documents/clusterfuzz/deploy/demo-target
+cd /home/william/Documents/clusterfuzz/deploy/demo
 ./build.sh 1
 ../scripts/ingest_build.sh
 ```
 
-Prebuilt zips may already be under `demo-target/out/`.
+Prebuilt zips may already be under `demo/out/`.
 
 ### PR path (preferred: GitHub App)
 
@@ -147,11 +193,11 @@ Restore by extracting over `data/` with the stack stopped, then start **without*
 | Symptom | Likely cause | What to try |
 | --- | --- | --- |
 | UI not on `:9300` | Port taken / server still starting | `ss -tlnp \| grep 9300`; free conflicting process; `docker compose logs -f cf-server` |
-| Healthcheck failing | Bootstrap incomplete or deps install | Wait through `start_period`; check `BOOTSTRAP_STATUS.md`; re-run `./scripts/bootstrap.sh` if needed |
+| Healthcheck failing | Bootstrap incomplete or deps install | Wait through `start_period`; check `status/BOOTSTRAP_STATUS.md`; re-run `./scripts/bootstrap.sh` if needed |
 | Bot: `Failed to get any fuzzing tasks` | No jobs/builds yet | Expected until ingest; otherwise check `data/local_gcs` |
 | Bot cannot see builds | Wrong storage root | Confirm both services mount `../data:/data` and use `/data` |
 | Bootstrap wiped data | `--bootstrap` / `bootstrap.sh` on non-first run | Restore from backup; avoid bootstrap on upgrades |
-| Workflow waiting for runner | Runner not started / labels | Start override compose with `runner.env`; labels must include `clusterfuzz-local` |
+| Workflow waiting for runner | Runner not started / labels | Start override compose with `env/runner.env`; labels must include `clusterfuzz-local` |
 | No PR comments | Permissions / no findings | `pull-requests: write`; check timed fuzz artifacts |
 | OOM / thrashing | Bot + runner + builds on one host | Reduce parallelism / fuzz timeout |
 

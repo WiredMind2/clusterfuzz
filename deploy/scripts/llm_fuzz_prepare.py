@@ -8,8 +8,9 @@ Writes:
 
 Env:
   LLM_FUZZ_ENABLED       — "1" to call LLM (default: treat as enabled if unset when invoked)
-  LLM_FUZZ_PROVIDER      — ollama | openrouter (default ollama); see llm_chat.py
-  LLM_FUZZ_BASE_URL / LLM_FUZZ_MODEL / LLM_FUZZ_TIMEOUT_S / OPENROUTER_API_KEY
+  LLM_FUZZ_PROVIDER      — ollama | openrouter | grok (default ollama); see llm_chat.py
+  LLM_FUZZ_BASE_URL / LLM_FUZZ_MODEL / LLM_FUZZ_TIMEOUT_S
+  OPENROUTER_API_KEY / GROK_PROXY_API_KEY / GROK_PROXY_API_KEY_FILE
   LLM_FUZZ_MAX_SEEDS     — default 32
   LLM_FUZZ_MAX_TOKENS    — dict tokens (default 64)
   LLM_FUZZ_MAX_SEED_BYTES — reject larger seeds (default 4096)

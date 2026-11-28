@@ -32,7 +32,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEPLOY_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ROOT_DIR="$(cd "${DEPLOY_DIR}/.." && pwd)"
-CALLER_TEMPLATE="${DEPLOY_DIR}/workflows/fuzz-pr-caller.yml.template"
+CALLER_TEMPLATE="${DEPLOY_DIR}/github/actions/fuzz-pr-caller.yml.template"
 FARM_REPO="${FARM_REPO:-WiredMind2/clusterfuzz}"
 UI_URL="${CLUSTERFUZZ_UI_URL:-http://127.0.0.1:9300}"
 
@@ -184,6 +184,9 @@ LLM_PROVIDER="${LLM_FUZZ_PROVIDER:-ollama}"
 if [[ "${LLM_PROVIDER}" == "openrouter" ]]; then
   LLM_MODEL="${LLM_FUZZ_MODEL:-qwen/qwen-2.5-coder-7b-instruct}"
   LLM_BASE="${LLM_FUZZ_BASE_URL:-https://openrouter.ai/api/v1}"
+elif [[ "${LLM_PROVIDER}" == "grok" ]]; then
+  LLM_MODEL="${LLM_FUZZ_MODEL:-grok-4.7}"
+  LLM_BASE="${LLM_FUZZ_BASE_URL:-http://127.0.0.1:9120/v1}"
 else
   LLM_MODEL="${LLM_FUZZ_MODEL:-Qwen2.5-Coder:1.5b}"
   LLM_BASE="${LLM_FUZZ_BASE_URL:-http://127.0.0.1:11434}"

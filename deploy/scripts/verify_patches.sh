@@ -38,10 +38,10 @@ do
 done
 
 # Dockerfile.bot should still reference the same copytree fix (belt-and-suspenders).
-if grep -q 'dirs_exist_ok=True' "${DEPLOY_DIR}/Dockerfile.bot"; then
-  echo "OK   Dockerfile.bot references dirs_exist_ok"
+if grep -q 'dirs_exist_ok=True' "${DEPLOY_DIR}/docker/Dockerfile.bot"; then
+  echo "OK   docker/Dockerfile.bot references dirs_exist_ok"
 else
-  echo "FAIL Dockerfile.bot missing dirs_exist_ok" >&2
+  echo "FAIL docker/Dockerfile.bot missing dirs_exist_ok" >&2
   fail=1
 fi
 

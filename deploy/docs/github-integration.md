@@ -26,14 +26,46 @@ If the runner is offline, PR fuzz jobs queue indefinitely — there is no fallba
 ## Self-hosted runner model
 
 1. Service **`gha-runner`** lives in the **override** file `deploy/docker-compose.runner.yml` (not started by main `docker compose up` alone).
-2. Configure `deploy/runner.env` from `runner.env.example`; see `deploy/GITHUB_RUNNER.md`.
+2. Configure `deploy/env/runner.env` from `env/runner.env.example`.
 3. Start with:
-   `docker compose -f docker-compose.yml -f docker-compose.runner.yml --env-file runner.env up -d gha-runner`
+   `docker compose -f docker-compose.yml -f docker-compose.runner.yml --env-file env/runner.env up -d gha-runner`
 4. Labels default: `self-hosted`, `linux`, **`clusterfuzz-local`**.
 5. Volumes: Docker socket; `./data` (symlink → repo-root `data/`) → `/data`; `deploy/` → `/opt/clusterfuzz/deploy:ro`.
 6. After registration, GitHub shows the runner as **Idle** when ready.
 
+### Register the runner (personal account)
+
+Labels used by fuzz workflows: `self-hosted`, `linux`, `clusterfuzz-local`.
+
+Register **one** runner to `WiredMind2/clusterfuzz`. Other repos are enabled with
+`./scripts/cf_enable_repo.sh OWNER/REPO --with-actions` and dispatch into this repo (see `multi-repo.md`).
+
+```bash
+cd deploy
+cp env/runner.env.example env/runner.env
+# REPO_URL=https://github.com/WiredMind2/clusterfuzz
+# RUNNER_SCOPE=repo
+# ACCESS_TOKEN=… or RUNNER_TOKEN=…
+docker compose -f docker-compose.yml -f docker-compose.runner.yml \
+  --env-file env/runner.env up -d --build gha-runner
+```
+
+Also set once (done automatically by `cf_enable_repo.sh`):
+
+```bash
+gh secret set CLUSTERFUZZ_CROSS_REPO_TOKEN --repo WiredMind2/clusterfuzz --body "$(gh auth token)"
+```
+
+Confirm in GitHub: repo Settings → Actions → Runners — **Idle**, labels include `clusterfuzz-local`.
+
+Notes:
+
+- `network_mode: host` on the runner so jobs reach the loopback Grok proxy (`:9120`), Ollama (`:11434`), and OTLP. OpenRouter uses outbound HTTPS when `LLM_FUZZ_PROVIDER=openrouter`.
+- `docker.sock` is mounted so jobs can build sibling containers.
+- Never commit `env/runner.env` or tokens.
+
 Re-registration is needed if `data/runner` registration files are deleted or the registration is revoked.
+
 
 ## Actions fallback walkthrough
 
@@ -41,7 +73,7 @@ Preferred path is the GitHub App ([github-app.md](github-app.md)) — no thin wo
 
 | Piece | Path |
 | --- | --- |
-| Thin caller template | `deploy/workflows/fuzz-pr-caller.yml.template` → copied as `.github/workflows/fuzz-pr.yml` by `cf_enable_repo.sh --with-actions` |
+| Thin caller template | `deploy/github/actions/fuzz-pr-caller.yml.template` → copied as `.github/workflows/fuzz-pr.yml` by `cf_enable_repo.sh --with-actions` |
 | Farm dispatch | `.github/workflows/fuzz-dispatch.yml` (`repository_dispatch`) |
 | Reusable job | `.github/workflows/fuzz-pr-reusable.yml` (runs on `gha-runner`) |
 
@@ -66,30 +98,34 @@ LLM assist is **glue only** (not upstream ClusterFuzz). Shared client: `scripts/
 
 | Provider | Default base | Default model | Auth |
 | --- | --- | --- | --- |
-| `ollama` (default) | `http://127.0.0.1:11434` | `Qwen2.5-Coder:1.5b` | none |
+| `ollama` (code default) | `http://127.0.0.1:11434` | `Qwen2.5-Coder:1.5b` | none |
+| `grok` (this farm) | `http://127.0.0.1:9120/v1` | `grok-4.7` | GrokServer `proxy.key` (`GROK_PROXY_API_KEY` or `GROK_PROXY_API_KEY_FILE`) |
 | `openrouter` | `https://openrouter.ai/api/v1` | `qwen/qwen-2.5-coder-7b-instruct` | `OPENROUTER_API_KEY` |
 
-Explicit `LLM_FUZZ_MODEL` / `LLM_FUZZ_BASE_URL` override the defaults. Target YAML may set `llm.provider`. The `gha-runner` service uses `network_mode: host` so PR jobs can reach loopback Ollama (and OTLP); OpenRouter is outbound HTTPS.
+This server’s App and runner env use **`grok`**: the local OpenAI-compatible proxy in `/home/william/GrokServer` (`llm.tetrazero.com`, loopback `:9120`). Compose mounts `data/proxy.key` at `/run/secrets/grok-proxy.key`. The proxy must be signed in (`GET /health` → `signed_in: true`).
+
+Explicit `LLM_FUZZ_MODEL` / `LLM_FUZZ_BASE_URL` override the defaults. Target YAML may set `llm.provider` only when the process env is empty. The `gha-runner` service uses `network_mode: host` so PR jobs can reach the loopback proxy (and OTLP).
 
 | Piece | Role |
 | --- | --- |
-| `scripts/llm_chat.py` | Shared Ollama / OpenRouter chat client |
+| `scripts/llm_chat.py` | Shared Ollama / tetrazero Grok / OpenRouter chat client |
 | `scripts/llm_fuzz_prepare.py` | Pre-fuzz seeds + libFuzzer `-dict=` |
 | `scripts/llm_crash_triage.py` | Short root-cause markdown for the PR review |
 | `scripts/llm_fuzz_enqueue.py` | After the PR job, queue a deep job |
-| `scripts/llm_fuzz_worker.py` | Longer seed batch + timed fuzz; follow-up comment on **new** crash hashes |
+| `scripts/llm_fuzz_worker.py` | Longer seed batch + timed fuzz; follow-up comment on **new** crash hashes (still posts if the PR was **merged within** `LLM_FUZZ_MERGED_GRACE_S`, default 24h; closed-without-merge is dropped) |
 | `docker-compose.llm-worker.yml` | Optional Compose service for the worker |
 
 ```bash
-# OpenRouter example (runner.env / github-app.env / llm-worker.env)
-LLM_FUZZ_PROVIDER=openrouter
-OPENROUTER_API_KEY=sk-or-...
+# This farm (runner.env / env/github-app.env / env/llm-worker.env)
+LLM_FUZZ_PROVIDER=grok
+LLM_FUZZ_BASE_URL=http://127.0.0.1:9120/v1
+LLM_FUZZ_MODEL=grok-4.7
 
-cp llm-worker.env.example llm-worker.env   # optional GITHUB_TOKEN for follow-ups
+cp env/llm-worker.env.example env/llm-worker.env   # optional GITHUB_TOKEN for follow-ups
 docker compose -f docker-compose.yml -f docker-compose.llm-worker.yml up -d llm-fuzz-worker
 ```
 
-Repo / env knobs: `LLM_FUZZ_ENABLED`, `LLM_FUZZ_PROVIDER`, `LLM_FUZZ_MODEL`, `LLM_FUZZ_BASE_URL`, `LLM_FUZZ_BG_ENABLED`, `OPENROUTER_API_KEY`. Prep/triage **fail open** if the provider is down or the OpenRouter key is missing so classic mutation still runs.
+Repo / env knobs: `LLM_FUZZ_ENABLED`, `LLM_FUZZ_PROVIDER`, `LLM_FUZZ_MODEL`, `LLM_FUZZ_BASE_URL`, `LLM_FUZZ_BG_ENABLED`, `LLM_FUZZ_MERGED_GRACE_S`, `GROK_PROXY_API_KEY`, `OPENROUTER_API_KEY`. Prep/triage **fail open** if the provider is down or the proxy key is missing so classic mutation still runs. Background follow-up comments still post when a PR was recently merged (default grace 24h) so findings remain visible if you reopen.
 
 **Not** used: LLM inside the mutation hot loop (too slow for the 60s SLA).
 
@@ -142,6 +178,6 @@ Store registration secrets in the host environment or a gitignored `deploy/.env`
 
 - **App path:** keep **`cf-github-app` + host cloudflared** for account-wide PR fuzzing ([github-app.md](github-app.md)). Farm repo `WiredMind2/clusterfuzz` uses the App only (no same-repo `fuzz-pr.yml`) to avoid duplicate comments.
 - **Actions path:** keep **`gha-runner` up** for target repos that still use thin `repository_dispatch` callers.
-- Diff-aware App jobs skip when the PR does not touch harness/`demo-target` paths; demo `BOOM` crashes are labeled as expected smoke.
+- Diff-aware App jobs fuzz when the PR touches harness/`demo/` paths **or** harness-covered product code (selective harnesses); uncovered product deltas open a harness PR instead. Demo `BOOM` crashes are labeled as expected smoke.
 
 See also: [github-app.md](github-app.md) (Sourcery-style App), [architecture.md](architecture.md) (data flow), [setup.md](setup.md) (registration steps), [multi-repo.md](multi-repo.md) (`cf_enable_repo.sh`), [limitations.md](limitations.md) (GitHub gaps).

@@ -14,7 +14,7 @@ services:
   cf-server:
     build:
       context: ..
-      dockerfile: deploy/Dockerfile.server
+      dockerfile: deploy/docker/Dockerfile.server
     image: clusterfuzz-server:local
     container_name: clusterfuzz-cf-server
     network_mode: host
@@ -38,7 +38,7 @@ services:
   cf-bot:
     build:
       context: ..
-      dockerfile: deploy/Dockerfile.bot
+      dockerfile: deploy/docker/Dockerfile.bot
     image: clusterfuzz-bot:local
     container_name: clusterfuzz-cf-bot
     network_mode: host

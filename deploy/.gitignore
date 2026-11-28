@@ -1,7 +1,7 @@
 # Never commit secrets
-runner.env
-runner.env.tmp
-llm-worker.env
-github-app.env
-github-app/private-key.pem
-github-app/*.pem
+env/runner.env
+env/runner.env.tmp
+env/llm-worker.env
+env/github-app.env
+github/app/private-key.pem
+github/app/*.pem

@@ -1,36 +1,36 @@
 # Optional background LLM-assisted deep-fuzz worker.
-# Requires an LLM provider (Ollama on :11434 by default, or OpenRouter) and shared data/.
+# Requires an LLM provider (Ollama, OpenRouter, or the tetrazero Grok proxy) and shared data/.
 #
-#   docker compose -f docker-compose.yml -f docker-compose.llm-worker.yml up -d --build llm-fuzz-worker
+#   docker compose -f docker-compose.yml -f docker-compose.llm-worker.yml \
+#     --env-file env/llm-worker.env up -d --build llm-fuzz-worker
 #
-# Optional: set GITHUB_TOKEN / OPENROUTER_API_KEY in llm-worker.env for comments / OpenRouter.
+# Optional: set GITHUB_TOKEN in env/llm-worker.env for follow-up comments.
+# LLM provider settings come from that env file. Grok uses the mounted proxy key.
 
 services:
   llm-fuzz-worker:
     build:
       context: .
-      dockerfile: Dockerfile.llm-worker
+      dockerfile: docker/Dockerfile.llm-worker
     image: clusterfuzz-llm-worker:local
     container_name: clusterfuzz-llm-fuzz-worker
     network_mode: host
     restart: unless-stopped
     working_dir: /opt/clusterfuzz/deploy
     env_file:
-      - llm-worker.env
+      - env/llm-worker.env
     environment:
       LLM_FUZZ_QUEUE_DIR: /data/llm_fuzz_queue
       LLM_FUZZ_DEPLOY_DIR: /opt/clusterfuzz/deploy
-      LLM_FUZZ_PROVIDER: ${LLM_FUZZ_PROVIDER:-ollama}
-      LLM_FUZZ_BASE_URL: ${LLM_FUZZ_BASE_URL:-http://127.0.0.1:11434}
-      LLM_FUZZ_MODEL: ${LLM_FUZZ_MODEL:-Qwen2.5-Coder:1.5b}
+      GROK_PROXY_API_KEY_FILE: /run/secrets/grok-proxy.key
       LLM_FUZZ_BG_SECONDS: ${LLM_FUZZ_BG_SECONDS:-600}
       LLM_FUZZ_BG_MAX_SEEDS: ${LLM_FUZZ_BG_MAX_SEEDS:-128}
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       LOCAL_GCS_ROOT: /data/local_gcs
       PYTHONUNBUFFERED: "1"
     volumes:
       - ../data:/data
       - .:/opt/clusterfuzz/deploy:ro
+      - /home/william/GrokServer/data/proxy.key:/run/secrets/grok-proxy.key:ro
       - /tmp/runner:/tmp/runner
     # Soft CPU throttle via compose (Docker cpus)
     cpus: 1.5

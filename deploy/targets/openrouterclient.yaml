@@ -9,7 +9,7 @@ ui_url: http://127.0.0.1:9300
 notes: App-only PR path (thin fuzz-pr.yml removed; cutover 2026-07-29)
 llm:
   enabled: true
-  provider: ollama
-  model: Qwen2.5-Coder:1.5b
-  base_url: http://127.0.0.1:11434
+  provider: grok
+  model: grok-4.7
+  base_url: http://127.0.0.1:9120/v1
   background: true

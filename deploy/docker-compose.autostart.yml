@@ -1,0 +1,45 @@
+# Autostart-only compose for TetrazeroDashboard: lightweight GitHub App webhook
+# worker (~tens of MiB idle). Heavy farm (cf-server/cf-bot/runners) is started
+# manually via ./scripts/cf-stack.sh when needed.
+#
+#   docker compose -f docker-compose.autostart.yml up -d
+
+services:
+  cf-github-app:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.github-app
+    image: clusterfuzz-github-app:local
+    container_name: clusterfuzz-cf-github-app
+    network_mode: host
+    restart: unless-stopped
+    env_file:
+      - env/github-app.env
+    environment:
+      DEPLOY_DIR: /opt/clusterfuzz/deploy
+      GITHUB_APP_BIND: ${GITHUB_APP_BIND:-127.0.0.1}
+      GITHUB_APP_PORT: ${GITHUB_APP_PORT:-9310}
+      GITHUB_APP_QUEUE_DIR: /data/github_app_queue
+      GITHUB_APP_WORK_DIR: /data/github_app_work
+      GITHUB_APP_DENY_LIST: /opt/clusterfuzz/deploy/github/app/deny-repos.txt
+      GITHUB_APP_PRIVATE_KEY_PATH: ${GITHUB_APP_PRIVATE_KEY_PATH:-/opt/clusterfuzz/deploy/github/app/private-key.pem}
+      LOCAL_GCS_ROOT: /data/local_gcs
+      CLUSTERFUZZ_UI_URL: ${CLUSTERFUZZ_UI_URL:-http://127.0.0.1:9300}
+      # LLM provider, model, and base URL come from env/github-app.env so a
+      # compose restart without --env-file does not clobber them.
+      GROK_PROXY_API_KEY_FILE: /run/secrets/grok-proxy.key
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4318}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-clusterfuzz-pr-fuzz}
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ../data:/data
+      - .:/opt/clusterfuzz/deploy:ro
+      - /home/william/GrokServer/data/proxy.key:/run/secrets/grok-proxy.key:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9310/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    cpus: 2.0
+    mem_limit: 4g
