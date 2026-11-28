@@ -163,31 +163,110 @@ def pending_repos(qdir: Path) -> set[str]:
     return repos
 
 
+def remote_head_sha(repo: str, token: str) -> str | None:
+    """Cheap remote HEAD lookup (no clone). None on any failure."""
+    url = f"https://github.com/{repo}.git"
+    cmd = ["git", "ls-remote", url, "HEAD"]
+    if token:
+        try:
+            from github_app_auth import git_auth_extraheader
+
+            cmd = ["git", "-c", f"http.https://github.com/.extraheader={git_auth_extraheader(token)}", *cmd]
+        except Exception:  # noqa: BLE001 — auth helper optional for public repos
+            pass
+    git_env = os.environ.copy()
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=git_env, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0 or not (result.stdout or "").strip():
+        return None
+    return (result.stdout or "").split()[0] or None
+
+
+def last_baseline(slug: str) -> dict[str, Any]:
+    """Read the repo's last result summary ({} when none)."""
+    path = results_dir() / slug / "latest.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
 def enqueue_nightly(force: bool = False) -> int:
-    """Enqueue due baseline jobs; returns the number enqueued."""
+    """Enqueue due baseline jobs; returns the number enqueued.
+
+    Unchanged repos are skipped (US-008), with two nuances:
+      - A partial run (``interrupted_by_budget``, whatever its status) is
+        resumed on an unchanged SHA — mutmut continues where it stopped.
+      - ``error`` is retried at the normal interval (it can be transient
+        infra), unlike final verdicts (ok / no_tests / no_mutants /
+        collect_failed / baseline_failed), which would only reproduce
+        themselves on unchanged code.
+    ``git ls-remote`` failures back off for an hour instead of retrying every
+    poll, and a skip sets ``last_check`` (re-check hourly for new commits)
+    rather than ``last_full`` (which gates the whole interval).
+    """
     if (env("MUTATION_NIGHTLY") or "1") != "1":
         return 0
     qdir = queue_dir()
     qdir.mkdir(parents=True, exist_ok=True)
     interval_h = float(env("MUTATION_NIGHTLY_HOURS") or "24")
+    recheck_s = float(env("MUTATION_RECHECK_S") or "3600")
     state = load_schedule_state()
     last: dict[str, Any] = state.get("last_full") if isinstance(state.get("last_full"), dict) else {}
+    last_check: dict[str, Any] = state.get("last_check") if isinstance(state.get("last_check"), dict) else {}
+    lsremote_fail: dict[str, Any] = (
+        state.get("last_lsremote_fail") if isinstance(state.get("last_lsremote_fail"), dict) else {}
+    )
     busy = pending_repos(qdir)
     now = time.time()
+    token = env("GITHUB_TOKEN") or ""
     enqueued = 0
     for entry in nightly_repos():
         repo = entry["repo"]
         if repo.lower() in busy:
             continue
         key = repo.lower()
-        last_ts = float(last.get(key) or 0)
-        if not force and (now - last_ts) < interval_h * 3600:
+        due_interval = (now - float(last.get(key) or 0)) >= interval_h * 3600
+        due_recheck = (now - float(last_check.get(key) or 0)) >= recheck_s
+        if not force and not (due_interval or due_recheck):
             continue
+        slug = slug_from_repo(repo)
+        prev = last_baseline(slug)
+        # Back off BEFORE calling ls-remote: the point is to not repeat a
+        # (potentially 30s-hanging) failing call every poll.
+        if (now - float(lsremote_fail.get(key) or 0)) < 3600:
+            continue  # silent backoff — already logged within this hour
+        head = remote_head_sha(repo, token)
+        if head is None:
+            log(f"skip {repo}: ls-remote failed this cycle (backing off 1h)")
+            state.setdefault("last_lsremote_fail", {})[key] = now
+            save_schedule_state(state)
+            continue
+        if head == str(prev.get("sha") or ""):
+            prev_status = str(prev.get("status") or "")
+            reached_verdict = prev_status in (
+                "ok",
+                "no_tests",
+                "no_mutants",
+                "collect_failed",
+                "baseline_failed",
+            ) and not prev.get("interrupted_by_budget")
+            if reached_verdict:
+                log(f"skip {repo}: unchanged sha {head[:10]}, last status={prev_status or 'none'}")
+                state.setdefault("last_check", {})[key] = now
+                save_schedule_state(state)
+                continue
+            log(f"{repo}: sha unchanged (last status={prev_status or 'none'}) — resuming")
         job = {
             "kind": "mutation",
             "scope": "full",
             "repo": repo,
             "target_id": entry["target_id"],
+            "sha": head,
             "enqueued_at": now,
         }
         dest = qdir / f"job-{int(now * 1000)}-{entry['target_id']}.json"
@@ -195,10 +274,11 @@ def enqueue_nightly(force: bool = False) -> int:
         tmp.write_text(json.dumps(job, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, dest)
         state.setdefault("last_full", {})[key] = now
+        state.setdefault("last_check", {})[key] = now
         save_schedule_state(state)
         last = state.get("last_full") or {}
         enqueued += 1
-        log(f"enqueued nightly baseline for {repo}")
+        log(f"enqueued nightly baseline for {repo} @ {head[:10]}")
     return enqueued
 
 
@@ -289,6 +369,8 @@ def process_job(job_path: Path) -> bool:
         str(checkout),
         "--artifact-dir",
         str(artifact_dir),
+        "--phase",
+        "nightly",
         "--full",
         "--budget-s",
         str(budget_s),
@@ -339,7 +421,48 @@ def process_job(job_path: Path) -> bool:
     return True
 
 
-def main() -> int:
+def enqueue_full(repo: str) -> Path:
+    """Write a forced full-scope job (US-009): bypasses the unchanged-SHA skip
+    because forced jobs are enqueued directly, never by the scheduler."""
+    qdir = queue_dir()
+    qdir.mkdir(parents=True, exist_ok=True)
+    target_id = slug_from_repo(repo)
+    for entry in nightly_repos():
+        if entry["repo"].lower() == repo.lower():
+            target_id = str(entry["target_id"])
+            break
+    now = time.time()
+    job = {
+        "kind": "mutation",
+        "scope": "full",
+        "force": True,
+        "repo": repo,
+        "target_id": target_id,
+        "enqueued_at": now,
+    }
+    dest = qdir / f"job-{int(now * 1000)}-{target_id}-forced.json"
+    tmp = dest.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(job, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, dest)
+    return dest
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--enqueue-full",
+        metavar="OWNER/REPO",
+        default=None,
+        help="write a forced full-scope job for this repo and exit (docker exec)",
+    )
+    args = parser.parse_args(argv)
+    if args.enqueue_full:
+        dest = enqueue_full(args.enqueue_full)
+        print(f"enqueued forced full run: {dest}")
+        return 0
+
     qdir = queue_dir()
     qdir.mkdir(parents=True, exist_ok=True)
     poll = float(env("MUTATION_POLL_S") or "15")

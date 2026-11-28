@@ -33,9 +33,15 @@ Env knobs:
   MUTATION_MAX_CHILDREN       — mutmut --max-children (default 2; containers
                                 see host cores, so an explicit cap avoids
                                 oversubscription)
+  MUTATION_PRECHECK_TIMEOUT_S — pytest --co pre-check timeout (default 90)
   MUTATION_TIMEOUT_FACTOR     — per-LLM-mutant pytest timeout factor (default 3)
   MUTATION_PER_MUTANT_TIMEOUT_S — per-LLM-mutant timeout cap (default 120)
   MUTATION_BASELINE_TIMEOUT_S — unmutated pytest baseline timeout (default 300)
+
+Two phases (US-007): ``--phase quick`` (default — the PR stage: collection
+pre-check, diff-scoped mutmut under a small budget, LLM mutants only while
+budget remains, per-SHA result cache) and ``--phase nightly`` (the deep
+baseline: same machinery, big budget, results labelled as the full baseline).
 """
 
 from __future__ import annotations
@@ -657,24 +663,38 @@ def run_llm_mutants(
     *,
     per_mutant_timeout_s: float,
     baseline_timeout_s: float,
+    max_exec: int,
 ) -> dict[str, Any]:
-    """Execute LLM mutants against the original tree, one at a time."""
+    """Execute LLM mutants against the original tree, one at a time.
+
+    The unmutated baseline is capped and its timeout is caught (a suite too
+    slow for the remaining budget skips the whole stage — it must never crash
+    the caller or be misreported). Mutants beyond ``max_exec`` are reported as
+    ``skipped_budget``: they were never run, so they are neither kills nor
+    survivors.
+    """
     summary: dict[str, Any] = {
         "generated": len(mutants),
         "executed": 0,
         "killed": 0,
         "survived": 0,
         "invalid": 0,
+        "skipped_budget": 0,
         "invalid_reasons": [],
         "baseline_failed": False,
     }
     tests_dir = "tests" if (repo_root / "tests").is_dir() else "test"
 
-    baseline = _run_cmd(
-        [venv_python, "-m", "pytest", "-x", "-q", tests_dir],
-        cwd=repo_root,
-        timeout_s=baseline_timeout_s,
-    )
+    try:
+        baseline = _run_cmd(
+            [venv_python, "-m", "pytest", "-x", "-q", tests_dir],
+            cwd=repo_root,
+            timeout_s=baseline_timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        summary["baseline_timeout"] = True
+        summary["baseline_tail"] = f"baseline exceeded {baseline_timeout_s:.0f}s — LLM stage skipped"
+        return summary
     if baseline.returncode != 0:
         # pytest exit 5 = no tests collected; anything else is a failing suite
         summary["baseline_failed"] = True
@@ -683,6 +703,9 @@ def run_llm_mutants(
 
     touched: set[Path] = set()
     for entry in mutants:
+        if summary["executed"] >= max_exec:
+            summary["skipped_budget"] += 1
+            continue
         target = (repo_root / entry["file"]).resolve()
         reason, original = apply_llm_mutant(repo_root, entry)
         if reason:
@@ -720,6 +743,27 @@ def run_llm_mutants(
 # ---------------------------------------------------------------------------
 
 
+def parse_collected_count(text: str) -> int | None:
+    """Parse 'N tests collected' / 'no tests collected' from pytest --co output.
+
+    Returns None when the output shows no recognizable count (e.g. an aborted
+    run) — callers treat that as "proceed with warning", not as a hard failure,
+    because some suites print extra plugin noise around the count.
+    """
+    if not text:
+        return None
+    low = text.lower()
+    if "no tests collected" in low and low.count("collected") == 1:
+        return 0
+    m = re.search(r"(\d+)(?:/\d+)?\s+tests?\s+collected", text)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"collected (\d+) item", text)
+    if m:
+        return int(m.group(1))
+    return None
+
+
 def sanitize_llm_line(text: str, *, max_chars: int = 300) -> str:
     """Neutralize @-handles and cap length for LLM text bound for PR comments."""
     out = re.sub(r"@([A-Za-z0-9-]+)", r"`@\1`", text or "")
@@ -741,6 +785,11 @@ def render_mutation_section(report: dict[str, Any], *, max_survivors: int = 5) -
     if status == "no_mutants":
         lines.append("Mutation testing skipped: the PR diff contains no mutable Python modules.")
         return "\n".join(lines)
+    if status == "collect_failed":
+        lines.append(f"Mutation testing skipped: {report.get('error') or 'pytest could not collect the test suite'}.")
+        for note in (report.get("degraded") or [])[:2]:
+            lines.append(f"- note: {sanitize_llm_line(note)}")
+        return "\n".join(lines)
     if status == "error":
         lines.append(f"Mutation stage failed: {report.get('error') or 'unknown error'}")
         for note in (report.get("degraded") or [])[:3]:
@@ -748,6 +797,16 @@ def render_mutation_section(report: dict[str, Any], *, max_survivors: int = 5) -
         return "\n".join(lines)
     score = report.get("score")
     counters = report.get("counters") or {}
+    if report.get("cached"):
+        when = report.get("cached_at_iso") or (
+            time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(report["cached_at"])))
+            if report.get("cached_at")
+            else None
+        )
+        lines.append(f"_Cached result{f' from {when}' if when else ''} — same commit, no re-run._")
+        lines.append("")
+    phase = report.get("phase") or "quick"
+    label = "Mutation (quick pass)" if phase == "quick" else "Mutation (full baseline)"
     if status == "baseline_failed":
         tail = sanitize_llm_line(str(report.get("baseline_tail") or ""))
         lines.append("Mutation testing skipped: the repo's own test suite fails on the unmutated tree.")
@@ -765,19 +824,19 @@ def render_mutation_section(report: dict[str, Any], *, max_survivors: int = 5) -
             score_line += f" — partial ({checked}/{total} checked, partial score {partial}%)"
         else:
             score_line += f" — partial ({checked}/{total} checked)"
-    lines.append(f"**Mutation {score_line}** (mutmut {report.get('engine_version') or '?'})")
+    lines.append(f"**{label} {score_line}** (mutmut {report.get('engine_version') or '?'})")
     if counters:
         compact = ", ".join(f"{k}={v}" for k, v in sorted(counters.items()) if v)
         if compact:
             lines.append("")
             lines.append(f"Counters: {compact}")
     llm = report.get("llm_mutants") or {}
-    if llm.get("baseline_failed"):
-        lines.append("LLM mutants skipped: baseline suite failed.")
+    if llm.get("baseline_failed") or llm.get("baseline_timeout"):
+        lines.append("LLM mutants skipped: baseline suite failed or exceeded its slice of the budget.")
     elif llm.get("generated"):
         lines.append(
             f"LLM mutants: {llm.get('killed', 0)} killed / {llm.get('survived', 0)} survived "
-            f"/ {llm.get('invalid', 0)} invalid (of {llm.get('generated', 0)})"
+            f"/ {llm.get('invalid', 0)} invalid ({llm.get('skipped_budget', 0)} skipped, of {llm.get('generated', 0)})"
         )
     survivors = report.get("survivors") or []
     if not survivors:
@@ -838,8 +897,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", type=Path, default=Path("."))
     parser.add_argument("--artifact-dir", type=Path, default=None)
     parser.add_argument("--out", type=Path, default=None, help="mutation.json path")
+    parser.add_argument("--phase", choices=("quick", "nightly"), default="quick")
+    parser.add_argument("--cache-dir", type=Path, default=None, help="quick-phase per-SHA result cache")
+    parser.add_argument("--head-sha", default="", help="commit SHA for the quick cache key")
+    parser.add_argument("--base-sha", default="", help="merge-base SHA (cache key component)")
     parser.add_argument("--changed-json", type=Path, default=None, help="JSON list of changed .py files")
-    parser.add_argument("--budget-s", type=float, default=float(env("MUTATION_PR_SECONDS") or "300"))
+    parser.add_argument(
+        "--budget-s", type=float, default=float(env("MUTATION_PR_SECONDS") or "120")
+    )
     parser.add_argument("--llm-mutants-json", type=Path, default=None)
     parser.add_argument("--timeout-multiplier", type=float, default=2.0)
     parser.add_argument("--full", action="store_true", help="ignore changed-json, run all mutants")
@@ -849,13 +914,48 @@ def main(argv: list[str] | None = None) -> int:
     artifact_dir = (args.artifact_dir or repo_root / "fuzz-artifacts").resolve()
     out_path = args.out or (artifact_dir / "mutation.json")
 
+    # Quick-phase cache (US-007), keyed by everything the result depends on:
+    # head SHA, base SHA, budget, engine version, LLM-mutants flag. Same head
+    # with a different base/budget/engine must not serve a stale report.
+    cache_file: Path | None = None
+    if args.phase == "quick" and args.cache_dir and args.head_sha:
+        if not re.fullmatch(r"[0-9a-fA-F]{7,40}", args.head_sha):
+            log(f"head-sha {args.head_sha!r} not hex — cache disabled")
+        else:
+            base_key = (re.fullmatch(r"[0-9a-fA-F]{7,40}", args.base_sha or "") and args.base_sha[:12]) or "nobase"
+            llm_key = "llm" if args.llm_mutants_json else "nollm"
+            version = (env("MUTMUT_VERSION") or "3.8.1").replace(".", "")
+            cache_name = f"{args.head_sha}-{base_key}-{int(args.budget_s)}-v{version}-{llm_key}.json"
+            cache_file = args.cache_dir / cache_name
+            if cache_file.is_file():
+                try:
+                    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                    if isinstance(cached, dict) and cached.get("status"):
+                        cached["cached"] = True
+                        cached_at = cached.get("finished_at")
+                        cached["cached_at_iso"] = (
+                            time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(cached_at)))
+                            if cached_at
+                            else None
+                        )
+                        cached.setdefault("phase", args.phase)
+                        default_report(out_path, **cached)
+                        log(f"cache hit for {args.head_sha[:10]} — reusing report")
+                        return 0
+                except (OSError, json.JSONDecodeError) as exc:
+                    log(f"cache unreadable, ignoring: {exc}")
+                    cache_file = None
+
     tests_dir = repo_root / "tests"
     if not tests_dir.is_dir():
         tests_dir = repo_root / "test"
     if not tests_dir.is_dir():
-        default_report(out_path, status="no_tests")
+        default_report(out_path, status="no_tests", phase=args.phase)
         log("no pytest tests directory — no_tests")
         return 0
+
+    started = time.monotonic()
+    degraded: list[str] = []
 
     changed: list[str] = []
     changed_specified = args.changed_json is not None and not args.full
@@ -891,6 +991,48 @@ def main(argv: list[str] | None = None) -> int:
         default_report(out_path, status="error", error="no usable venv for mutmut", degraded=degraded)
         return 0
 
+    # Collection pre-check (US-007), after venv setup so repo test deps are
+    # importable: fail fast when the suite cannot even be collected, instead
+    # of burning the budget on a mutmut baseline that is guaranteed to abort.
+    # Exit codes decide (pytest: 5 = no tests collected, 2/3/4 = interrupted /
+    # usage / internal error — collection failures land here); the text count
+    # is only for the log line. A pre-check timeout degrades and proceeds —
+    # the budget still bounds everything after it.
+    precheck_timeout_s = float(env("MUTATION_PRECHECK_TIMEOUT_S") or "90")
+    try:
+        precheck = _run_cmd(
+            [venv_python, "-m", "pytest", "--co", "-q", str(tests_dir)],
+            cwd=repo_root,
+            timeout_s=precheck_timeout_s,
+        )
+        pre_rc = precheck.returncode
+        collected = parse_collected_count(precheck.stdout or "")
+    except subprocess.TimeoutExpired:
+        degraded.append(f"pre-check timed out after {precheck_timeout_s:.0f}s — proceeding under budget")
+        pre_rc, collected = None, None
+    if pre_rc is not None and (pre_rc == 5 or pre_rc in (2, 3, 4)):
+        # The exit code is authoritative: 5 = no tests collected, 2/3/4 =
+        # interrupted / usage / internal (collection failures land here).
+        default_report(
+            out_path,
+            status="collect_failed",
+            phase=args.phase,
+            error=f"pytest pre-check failed (exit {pre_rc}: no/zero tests collected)",
+            degraded=degraded + [((precheck.stdout or "") + (precheck.stderr or ""))[-400:]]
+            if collected is not None
+            else degraded,
+        )
+        log(f"pre-check: exit {pre_rc} — collect_failed")
+        return 0
+    if pre_rc is None:
+        pass  # timeout note already appended
+    elif pre_rc not in (0, 1):
+        degraded.append(f"pre-check exit {pre_rc} — proceeding under budget")
+    elif collected is not None:
+        log(f"pre-check: {collected} tests collected")
+    else:
+        degraded.append("pre-check output unrecognized — proceeding under budget")
+
     engine_version = check_mutmut_version(venv_python)
     wanted = env("MUTMUT_VERSION") or "3.8.1"
     if engine_version and engine_version != wanted:
@@ -916,9 +1058,12 @@ def main(argv: list[str] | None = None) -> int:
     counters: dict[str, int] = {}
     statuses: dict[str, int] = {}
     survivors: list[dict[str, str]] = []
+    # Setup (venv, pre-check) is charged against the phase budget too: mutmut
+    # gets whatever is left, with a small floor so tiny repos still run.
+    mutmut_budget_s = max(args.budget_s - (time.monotonic() - started), 30.0)
     try:
         run_info = run_mutmut(
-            venv_python, repo_root, wildcards=wildcards, budget_s=args.budget_s, max_children=max_children
+            venv_python, repo_root, wildcards=wildcards, budget_s=mutmut_budget_s, max_children=max_children
         )
         counters, statuses, survivors, results_notes = collect_results(venv_python, repo_root)
         degraded.extend(results_notes)
@@ -934,6 +1079,7 @@ def main(argv: list[str] | None = None) -> int:
         default_report(
             out_path,
             status=status,
+            phase=args.phase,
             error=None if status == "budget_interrupted" else "mutmut produced no stats",
             counters={},
             score=None,
@@ -948,22 +1094,34 @@ def main(argv: list[str] | None = None) -> int:
     llm_mutants, llm_note = load_llm_mutants(args.llm_mutants_json)
     if llm_note:
         degraded.append(llm_note)
-    if llm_mutants:
-        factor = float(env("MUTATION_TIMEOUT_FACTOR") or "3")
+    remaining_s = args.budget_s - (time.monotonic() - started)
+    if llm_mutants and remaining_s < 20:
+        degraded.append(f"LLM mutants skipped: {remaining_s:.0f}s of budget left (< 20s)")
+    elif llm_mutants:
         cap = float(env("MUTATION_PER_MUTANT_TIMEOUT_S") or "120")
-        per_mutant = min(max(args.budget_s / max(len(llm_mutants), 1) * factor, 10.0), cap)
-        log(f"executing {len(llm_mutants)} LLM mutants (per-mutant timeout {per_mutant:.0f}s)")
+        # Floor the per-mutant timeout (a timeout counts as a kill, so a too-
+        # small value would report false kills) and only run as many mutants
+        # as the remaining budget can honestly afford; the rest are reported
+        # as skipped_budget, never as kills.
+        per_mutant = min(max(remaining_s / max(len(llm_mutants), 1), 10.0), cap)
+        max_exec = max(int(remaining_s // per_mutant), 1)
+        log(
+            f"executing up to {max_exec}/{len(llm_mutants)} LLM mutants "
+            f"(per-mutant timeout {per_mutant:.0f}s, {remaining_s:.0f}s left)"
+        )
         llm_summary = run_llm_mutants(
             venv_python,
             repo_root,
             llm_mutants,
             per_mutant_timeout_s=per_mutant,
-            baseline_timeout_s=float(env("MUTATION_BASELINE_TIMEOUT_S") or "300"),
+            baseline_timeout_s=min(float(env("MUTATION_BASELINE_TIMEOUT_S") or "300"), max(remaining_s, 10.0)),
+            max_exec=max_exec,
         )
 
     report = default_report(
         out_path,
         status="ok",
+        phase=args.phase,
         score=compute_score(counters),
         counters=counters,
         status_counts=statuses,
@@ -974,7 +1132,19 @@ def main(argv: list[str] | None = None) -> int:
         budget_s=args.budget_s,
         wildcards=wildcards,
         degraded=degraded,
+        finished_at=int(time.time()),
     )
+    if cache_file is not None and args.phase == "quick" and not report.get("cached"):
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache_file.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, cache_file)
+            # Pointer for the shell: llm_mutant_triage refreshes this file with
+            # the triaged report so cache hits keep their classifications.
+            (artifact_dir / "mutation_cache_path.txt").write_text(str(cache_file) + "\n", encoding="utf-8")
+        except OSError as exc:
+            log(f"cache write failed: {exc}")
     log(f"mutation {report.get('score')}% ({counters.get('killed')} killed, {counters.get('survived')} survived)")
     return 0
 

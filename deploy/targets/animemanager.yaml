@@ -16,7 +16,7 @@ ui_url: http://127.0.0.1:9300
 notes: App-only PR path (thin fuzz-pr.yml removed; cutover 2026-07-29)
 mutation:
   enabled: true
-  seconds: 300
+  seconds: 120
   nightly: true
 llm:
   enabled: true

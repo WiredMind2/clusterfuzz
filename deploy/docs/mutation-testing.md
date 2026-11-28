@@ -7,6 +7,21 @@ failing run **kills** the mutant, a passing run means the mutant **survived**
 measures execution. It complements fuzzing: fuzzing finds crashes, mutation
 testing grades whether tests/harnesses would catch bugs.
 
+## Two phases
+
+| | Phase 1 — quick (PR stage) | Phase 2 — deep (nightly worker) |
+| --- | --- | --- |
+| Budget | 120s default (`mutation.seconds`) | 3600s default (`MUTATION_NIGHTLY_BUDGET_S`) |
+| Scope | changed modules only | full repo |
+| Runs | per PR job, before the bot comment | nightly per target, one at a time |
+| Pre-check | pytest `--co` collection check (fail-fast, ≤90s) | same |
+| Cache | per-SHA: same commit reuses the report | persistent checkout, mutmut resumes |
+| Comment label | "Mutation (quick pass)" | "Mutation (full baseline)" |
+
+The quick pass answers within a couple of minutes (varying with the suite:
+collection time is suite-dependent), flags obvious mistakes in the diff, and
+labels partial results. The nightly pass does the deep full-repo work.
+
 Engine: **mutmut**, pinned (`MUTMUT_VERSION`, default `3.8.1`), installed at
 run time into the target repo's venv (pytest arrives as a mutmut dependency —
 we never install a bare unpinned pytest that could fight the repo's pin).
@@ -25,6 +40,25 @@ wheel source: `score = (killed + timeout) / (total - skipped) * 100`.
 | PR comment section | `publish_findings.py` (`## Mutation`) | Single-comment contract preserved; section appears only when the stage ran |
 | Harness evidence | `propose_harness.py` + `open_harness_pr.py --body-extra` | Harness PR body gains a Mutation-evidence line (opt-in `mutation.gate`) |
 | Self-test | `scripts/mutation_selftest.sh` + `tests/fixtures/mutation_selftest/` | Known-outcome fixture: ≥1 killed, ≥1 surviving |
+
+## Triggers and skipping (no wasted work)
+
+- **Quick pass**: runs automatically on PRs for opted-in targets; results are
+  cached **per commit SHA** — re-running the same commit reuses the report
+  (marked "cached" in the comment). Only changed code is ever mutated.
+- **Nightly pass**: the scheduler compares each repo's remote HEAD SHA with
+  the SHA of its last result; unchanged repos are skipped entirely (logged).
+  Only `budget_interrupted` runs re-enqueue on an unchanged SHA (mutmut
+  resumes where it stopped).
+- **Manual full run** (operator or their agent):
+  ```bash
+  docker exec clusterfuzz-cf-mutation-worker \
+    python3 /opt/clusterfuzz/deploy/scripts/mutation_worker.py \
+    --enqueue-full WiredMind2/AnimeManager
+  ```
+  This writes a forced job that bypasses the unchanged-SHA skip (a full deep
+  baseline runs even for an unchanged repo). Dropping a raw job file with
+  `"force": true` into `MUTATION_QUEUE_DIR` is equivalent.
 
 ## Enabling it
 

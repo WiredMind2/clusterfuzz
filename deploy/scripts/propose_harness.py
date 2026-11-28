@@ -83,7 +83,7 @@ def build_mutation_evidence(repo_root: Path, out_dir: Path, base: str, head: str
             ],
             capture_output=True,
             text=True,
-            timeout=float(budget_s) + 300,
+            timeout=float(budget_s) + 420,
             check=False,
         )
         if not evidence_path.is_file():

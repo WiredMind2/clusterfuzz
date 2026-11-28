@@ -1269,7 +1269,7 @@ class MutationLlmMutantsTest(unittest.TestCase):
 
             with mock.patch.object(ms, "_run_cmd", side_effect=fake_run):
                 summary = ms.run_llm_mutants(
-                    "python", repo, mutants, per_mutant_timeout_s=60, baseline_timeout_s=30
+                    "python", repo, mutants, per_mutant_timeout_s=60, baseline_timeout_s=30, max_exec=5
                 )
             self.assertEqual(summary["killed"], 1)
             self.assertEqual(summary["survived"], 1)
@@ -1284,7 +1284,7 @@ class MutationLlmMutantsTest(unittest.TestCase):
 
             with mock.patch.object(ms, "_run_cmd", side_effect=timeout_run):
                 summary = ms.run_llm_mutants(
-                    "python", repo, mutants[:1], per_mutant_timeout_s=60, baseline_timeout_s=30
+                    "python", repo, mutants[:1], per_mutant_timeout_s=60, baseline_timeout_s=30, max_exec=5
                 )
             self.assertEqual(summary["killed"], 1)
             # baseline failure short-circuits
@@ -1293,12 +1293,52 @@ class MutationLlmMutantsTest(unittest.TestCase):
 
             with mock.patch.object(ms, "_run_cmd", side_effect=failing_baseline):
                 summary = ms.run_llm_mutants(
-                    "python", repo, mutants, per_mutant_timeout_s=60, baseline_timeout_s=30
+                    "python", repo, mutants, per_mutant_timeout_s=60, baseline_timeout_s=30, max_exec=5
                 )
             self.assertTrue(summary["baseline_failed"])
             self.assertEqual(summary["executed"], 0)
             # file restored to original after everything
             self.assertIn("a + b", (repo / "shared" / "calc.py").read_text(encoding="utf-8"))
+            # baseline timeout skips the stage without crashing
+            def baseline_timeout(cmd, **kwargs):
+                if "-x" in cmd:
+                    raise subprocess.TimeoutExpired(cmd, 30)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(ms, "_run_cmd", side_effect=baseline_timeout):
+                summary = ms.run_llm_mutants(
+                    "python", repo, mutants, per_mutant_timeout_s=60, baseline_timeout_s=30, max_exec=5
+                )
+            self.assertTrue(summary["baseline_timeout"])
+            self.assertEqual(summary["executed"], 0)
+
+    def test_run_llm_mutants_respects_max_exec(self):
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "shared").mkdir()
+            (repo / "shared" / "calc.py").write_text(
+                "def cap(v):\n    if v > 10:\n        return 10\n    return v\n",
+                encoding="utf-8",
+            )
+            mutants = [
+                {"file": "shared/calc.py", "old": "v > 10", "new": "v >= 10"},
+                {"file": "shared/calc.py", "old": "return 10", "new": "return 11"},
+            ]
+
+            def fake_run(cmd, **kwargs):
+                # mutant pytest runs pass -> survived (rc 0); baseline passes
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(ms, "_run_cmd", side_effect=fake_run):
+                summary = ms.run_llm_mutants(
+                    "python", repo, mutants, per_mutant_timeout_s=60, baseline_timeout_s=30, max_exec=1
+                )
+            self.assertEqual(summary["executed"], 1)
+            self.assertEqual(summary["survived"], 1)
+            self.assertEqual(summary["skipped_budget"], 1)
+            self.assertEqual(summary["killed"], 0)
 
     def test_render_separates_llm_counts_from_mutmut_score(self):
         import mutation_score as ms
@@ -1317,7 +1357,7 @@ class MutationLlmMutantsTest(unittest.TestCase):
         self.assertEqual(report["score"], ms.compute_score(report["counters"]))
         md = ms.render_mutation_section(report)
         self.assertIn("score 75.0%", md)
-        self.assertIn("LLM mutants: 1 killed / 1 survived / 0 invalid (of 2)", md)
+        self.assertIn("LLM mutants: 1 killed / 1 survived / 0 invalid (0 skipped, of 2)", md)
         self.assertIn("a.py", md)
         self.assertIn("actionable", md)
 
@@ -1582,7 +1622,9 @@ class MutationWorkerTest(unittest.TestCase):
                 "CLUSTERFUZZ_TARGETS_DIR": td,
             }
             self._targets_dir(root)
-            with mock.patch.dict(os.environ, envs):
+            with mock.patch.dict(os.environ, envs), mock.patch.object(
+                mw, "remote_head_sha", return_value="fedcba0987654321"
+            ):
                 self.assertEqual(mw.enqueue_nightly(), 1)
                 jobs = list((root / "queue").glob("job-*.json"))
                 self.assertEqual(len(jobs), 1)
@@ -1691,6 +1733,382 @@ class MutationWorkerTest(unittest.TestCase):
             history = (root / "results" / "on" / "history.jsonl").read_text(encoding="utf-8").strip().splitlines()
             self.assertEqual(len(history), 1)
             self.assertEqual(json.loads(history[0])["score"], 91.0)
+
+
+class MutationQuickPhaseTest(unittest.TestCase):
+    """US-007: quick phase — pre-check parse, labels, per-SHA cache."""
+
+    def test_parse_collected_count(self):
+        import mutation_score as ms
+
+        self.assertEqual(ms.parse_collected_count("1761/1805 tests collected (44 deselected)"), 1761)
+        self.assertEqual(ms.parse_collected_count("4 tests collected in 0.01s"), 4)
+        self.assertEqual(ms.parse_collected_count("collected 12 items"), 12)
+        self.assertEqual(ms.parse_collected_count("no tests collected"), 0)
+        self.assertIsNone(ms.parse_collected_count("INTERNALERROR> boom"))
+
+    def test_render_quick_and_cached_labels(self):
+        import mutation_score as ms
+
+        base = {
+            "status": "ok",
+            "score": 75.0,
+            "counters": {"killed": 3, "survived": 1, "total": 4},
+            "survivors": [],
+            "degraded": [],
+        }
+        quick = ms.render_mutation_section({**base, "phase": "quick"})
+        self.assertIn("Mutation (quick pass)", quick)
+        self.assertNotIn("full baseline", quick)
+        nightly = ms.render_mutation_section({**base, "phase": "nightly"})
+        self.assertIn("Mutation (full baseline)", nightly)
+        cached = ms.render_mutation_section(
+            {**base, "phase": "quick", "cached": True, "cached_at": 1795800000}
+        )
+        self.assertIn("Cached result from 2026-11-27 17:20 UTC", cached)
+        self.assertIn("same commit", cached.lower())
+
+    def test_main_cache_hit_skips_all_work(self):
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            cache_dir = Path(td) / "cache" / "demo"
+            cache_dir.mkdir(parents=True)
+            sha = "abc123def4567890"
+            cache_name = f"{sha}-nobase-120-v381-nollm.json"
+            (cache_dir / cache_name).write_text(
+                json.dumps({"status": "ok", "score": 80.0, "finished_at": 1795800000}),
+                encoding="utf-8",
+            )
+            out = Path(td) / "mutation.json"
+            sentinel = mock.MagicMock(side_effect=AssertionError("venv must not be touched on cache hit"))
+
+            with mock.patch.object(ms, "find_or_create_venv", sentinel):
+                rc = ms.main(
+                    [
+                        "--repo-root",
+                        str(repo),
+                        "--artifact-dir",
+                        str(td),
+                        "--phase",
+                        "quick",
+                        "--cache-dir",
+                        str(Path(td) / "cache" / "demo"),
+                        "--head-sha",
+                        sha,
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            report = json.loads(out.read_text(encoding="utf-8"))
+            self.assertTrue(report["cached"])
+            self.assertEqual(report["score"], 80.0)
+            sentinel.assert_not_called()
+
+    def test_main_no_tests_not_cached(self):
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()  # no tests dir -> no_tests; but cache only written on ok
+            cache_dir = Path(td) / "cache" / "demo"
+            rc = ms.main(
+                [
+                    "--repo-root",
+                    str(repo),
+                    "--artifact-dir",
+                    str(td),
+                    "--phase",
+                    "quick",
+                    "--cache-dir",
+                    str(cache_dir),
+                    "--head-sha",
+                    "abc123def4567890",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            report = json.loads((Path(td) / "mutation.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "no_tests")
+            self.assertEqual(report["phase"], "quick")
+            # no_tests is not cached (cache is for completed quick runs only)
+            self.assertEqual(list(cache_dir.glob("*.json")), [])
+
+    def test_main_ok_quick_run_writes_cache_and_pointer(self):
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / "tests").mkdir(parents=True)
+            (repo / "tests" / "test_x.py").write_text("def test_x():\n    assert True\n", encoding="utf-8")
+            cache_dir = Path(td) / "cache" / "demo"
+
+            def fake_run(cmd, **kwargs):
+                if "--co" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "3 tests collected in 0.01s", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(ms, "_run_cmd", side_effect=fake_run), mock.patch.object(
+                ms, "find_or_create_venv", return_value=("python3", [])
+            ), mock.patch.object(ms, "check_mutmut_version", return_value="3.8.1"), mock.patch.object(
+                ms,
+                "run_mutmut",
+                return_value={"interrupted_by_budget": False, "rc": 0, "stdout_tail": ""},
+            ), mock.patch.object(
+                ms,
+                "collect_results",
+                return_value=(
+                    {"killed": 2, "survived": 1, "total": 3},
+                    {"killed": 2, "survived": 1},
+                    [],
+                    [],
+                ),
+            ):
+                rc = ms.main(
+                    [
+                        "--repo-root",
+                        str(repo),
+                        "--artifact-dir",
+                        str(td),
+                        "--phase",
+                        "quick",
+                        "--cache-dir",
+                        str(cache_dir),
+                        "--head-sha",
+                        "abc123def4567890",
+                        "--base-sha",
+                        "def456abc1230000",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            report = json.loads((Path(td) / "mutation.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "ok")
+            self.assertEqual(report["phase"], "quick")
+            cache_files = list(cache_dir.glob("*.json"))
+            self.assertEqual(len(cache_files), 1)
+            # key includes base sha + budget + engine + llm flag
+            name = cache_files[0].name
+            self.assertIn("abc123def4567890-def456abc123-120-v381-nollm", name)
+            self.assertTrue((Path(td) / "mutation_cache_path.txt").is_file())
+            # second run with the same key: cache hit, no venv/mutmut work
+            sentinel = mock.MagicMock(side_effect=AssertionError("cache hit must not touch venv"))
+
+            with mock.patch.object(ms, "_run_cmd", sentinel), mock.patch.object(
+                ms, "find_or_create_venv", sentinel
+            ):
+                rc = ms.main(
+                    [
+                        "--repo-root",
+                        str(repo),
+                        "--artifact-dir",
+                        str(td),
+                        "--phase",
+                        "quick",
+                        "--cache-dir",
+                        str(cache_dir),
+                        "--head-sha",
+                        "abc123def4567890",
+                        "--base-sha",
+                        "def456abc1230000",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            cached_report = json.loads((Path(td) / "mutation.json").read_text(encoding="utf-8"))
+            self.assertTrue(cached_report["cached"])
+            self.assertIn("cached_at_iso", cached_report)
+            sentinel.assert_not_called()
+
+    def test_main_collect_failed_via_precheck_exit_code(self):
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / "tests").mkdir(parents=True)
+            (repo / "tests" / "test_broken.py").write_text("import nonexistent_module_xyz\n", encoding="utf-8")
+
+            def fake_run(cmd, **kwargs):
+                if "--version" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "mutmut, version 3.8.1", "")
+                if "--co" in cmd:
+                    # pytest exit 2: interrupted by collection errors
+                    return subprocess.CompletedProcess(cmd, 2, "ERROR collecting tests/test_broken.py", "")
+                raise AssertionError(f"unexpected call after failed pre-check: {cmd}")
+
+            with mock.patch.object(ms, "_run_cmd", side_effect=fake_run), mock.patch.object(
+                ms, "find_or_create_venv", return_value=("python3", [])
+            ):
+                rc = ms.main(
+                    [
+                        "--repo-root",
+                        str(repo),
+                        "--artifact-dir",
+                        str(td),
+                        "--phase",
+                        "quick",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            report = json.loads((Path(td) / "mutation.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "collect_failed")
+            self.assertIn("exit 2", report["error"])
+
+    def test_render_collect_failed(self):
+        import mutation_score as ms
+
+        md = ms.render_mutation_section(
+            {"status": "collect_failed", "phase": "quick", "error": "pytest pre-check failed (exit 2)", "degraded": ["tail here"]}
+        )
+        self.assertIn("Mutation testing skipped", md)
+        self.assertIn("exit 2", md)
+
+
+class MutationWorkerSkipTest(unittest.TestCase):
+    """US-008/US-009: unchanged-SHA skip and the manual full-run trigger."""
+
+    def _env(self, root: Path) -> dict:
+        return {
+            "MUTATION_QUEUE_DIR": str(root / "queue"),
+            "MUTATION_RESULTS_DIR": str(root / "results"),
+            "CLUSTERFUZZ_TARGETS_DIR": str(root / "targets"),
+        }
+
+    def _setup(self, root: Path, *, latest: dict | None) -> None:
+        tdir = root / "targets"
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "on.yaml").write_text(
+            "id: on\ngithub: WiredMind2/On\nmutation:\n  nightly: true\n", encoding="utf-8"
+        )
+        if latest is not None:
+            rdir = root / "results" / "on"
+            rdir.mkdir(parents=True, exist_ok=True)
+            (rdir / "latest.json").write_text(json.dumps(latest), encoding="utf-8")
+
+    def test_unchanged_sha_skips(self):
+        import mutation_worker as mw
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._setup(root, latest={"sha": "abc123", "status": "ok"})
+            with mock.patch.dict(os.environ, self._env(root)), mock.patch.object(
+                mw, "remote_head_sha", return_value="abc123"
+            ):
+                self.assertEqual(mw.enqueue_nightly(), 0)
+            self.assertEqual(list((root / "queue").glob("job-*.json")), [])
+
+    def test_unchanged_sha_with_budget_interrupted_resumes(self):
+        import mutation_worker as mw
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._setup(root, latest={"sha": "abc123", "status": "budget_interrupted"})
+            with mock.patch.dict(os.environ, self._env(root)), mock.patch.object(
+                mw, "remote_head_sha", return_value="abc123"
+            ):
+                self.assertEqual(mw.enqueue_nightly(), 1)
+
+    def test_changed_sha_enqueues_and_error_status_retries(self):
+        import mutation_worker as mw
+
+        # same sha + error status -> RETRY at the normal interval (error can be
+        # transient infra: pip/network); only final verdicts skip
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._setup(root, latest={"sha": "abc123", "status": "error"})
+            with mock.patch.dict(os.environ, self._env(root)), mock.patch.object(
+                mw, "remote_head_sha", return_value="abc123"
+            ):
+                self.assertEqual(mw.enqueue_nightly(), 1)
+        # changed sha -> enqueue regardless
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._setup(root, latest={"sha": "abc123", "status": "error"})
+            with mock.patch.dict(os.environ, self._env(root)), mock.patch.object(
+                mw, "remote_head_sha", return_value="def456"
+            ):
+                self.assertEqual(mw.enqueue_nightly(), 1)
+
+    def test_partial_ok_run_resumes_on_unchanged_sha(self):
+        import mutation_worker as mw
+
+        # A budget-interrupted run is saved as ok + interrupted_by_budget:
+        # it must resume, not be treated as a finished verdict.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._setup(
+                root, latest={"sha": "abc123", "status": "ok", "interrupted_by_budget": True}
+            )
+            with mock.patch.dict(os.environ, self._env(root)), mock.patch.object(
+                mw, "remote_head_sha", return_value="abc123"
+            ):
+                self.assertEqual(mw.enqueue_nightly(), 1)
+
+    def test_finished_verdicts_skip_on_unchanged_sha(self):
+        import mutation_worker as mw
+
+        for status in ("ok", "no_tests", "no_mutants", "collect_failed", "baseline_failed"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                self._setup(root, latest={"sha": "abc123", "status": status})
+                with mock.patch.dict(os.environ, self._env(root)), mock.patch.object(
+                    mw, "remote_head_sha", return_value="abc123"
+                ):
+                    self.assertEqual(mw.enqueue_nightly(), 0, status)
+
+    def test_lsremote_backoff_is_silent_within_the_hour(self):
+        import mutation_worker as mw
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._setup(root, latest=None)
+            envs = self._env(root)
+            with mock.patch.dict(os.environ, envs), mock.patch.object(
+                mw, "remote_head_sha", return_value=None
+            ) as ls:
+                self.assertEqual(mw.enqueue_nightly(), 0)
+                self.assertEqual(ls.call_count, 1)
+                # within the backoff window: no second ls-remote call at all
+                self.assertEqual(mw.enqueue_nightly(), 0)
+                self.assertEqual(ls.call_count, 1)
+
+    def test_lsremote_failure_skips_cycle(self):
+        import mutation_worker as mw
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._setup(root, latest=None)
+            with mock.patch.dict(os.environ, self._env(root)), mock.patch.object(
+                mw, "remote_head_sha", return_value=None
+            ):
+                self.assertEqual(mw.enqueue_nightly(), 0)
+            self.assertEqual(list((root / "queue").glob("job-*.json")), [])
+
+    def test_no_previous_result_enqueues(self):
+        import mutation_worker as mw
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._setup(root, latest=None)
+            with mock.patch.dict(os.environ, self._env(root)), mock.patch.object(
+                mw, "remote_head_sha", return_value="abc123"
+            ):
+                self.assertEqual(mw.enqueue_nightly(), 1)
+
+    def test_enqueue_full_cli(self):
+        import mutation_worker as mw
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            envs = self._env(root)
+            envs["MUTATION_NIGHTLY"] = "0"  # scheduler off; CLI must still work
+            with mock.patch.dict(os.environ, envs):
+                rc = mw.main(["--enqueue-full", "WiredMind2/On"])
+            self.assertEqual(rc, 0)
+            jobs = list((root / "queue").glob("job-*-forced.json"))
+            self.assertEqual(len(jobs), 1)
+            job = json.loads(jobs[0].read_text(encoding="utf-8"))
+            self.assertTrue(job["force"])
+            self.assertEqual(job["repo"], "WiredMind2/On")
+            self.assertEqual(job["scope"], "full")
 
 
 if __name__ == "__main__":

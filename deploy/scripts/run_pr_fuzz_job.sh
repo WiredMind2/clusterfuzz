@@ -464,10 +464,22 @@ print('changed py files:', changed)
     fi
     python3 "${DEPLOY_DIR}/scripts/mutation_score.py" \
       --repo-root "${REPO_ROOT}" --artifact-dir "${ARTIFACT_DIR}" \
+      --phase quick \
+      --cache-dir "${MUTATION_QUICK_DIR:-/data/mutation_quick}/${TARGET_ID}" \
+      --head-sha "${GITHUB_SHA:-}" \
+      --base-sha "${BASE_SHA:-}" \
       --changed-json "${ARTIFACT_DIR}/changed_py.json" \
-      --budget-s "${MUTATION_PR_SECONDS:-300}" \
+      --budget-s "${MUTATION_PR_SECONDS:-120}" \
       ${GEN_ARGS+"${GEN_ARGS[@]}"} || true
     python3 "${DEPLOY_DIR}/scripts/llm_mutant_triage.py" || true
+    # Refresh the quick cache with the TRIAGED report (pointer written by
+    # mutation_score.py) so cache hits keep their classifications.
+    if [[ -f "${ARTIFACT_DIR}/mutation_cache_path.txt" && -f "${ARTIFACT_DIR}/mutation.json" ]]; then
+      CACHE_TARGET="$(cat "${ARTIFACT_DIR}/mutation_cache_path.txt" 2>/dev/null || true)"
+      if [[ -n "${CACHE_TARGET:-}" ]]; then
+        cp "${ARTIFACT_DIR}/mutation.json" "${CACHE_TARGET}" || true
+      fi
+    fi
   fi
 fi
 
