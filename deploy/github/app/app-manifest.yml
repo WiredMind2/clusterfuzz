@@ -21,6 +21,7 @@ default_events:
   - pull_request
   - installation
   - installation_repositories
+  - issue_comment
 default_permissions:
   contents: write
   issues: write

@@ -744,6 +744,178 @@ class WorkerPool:
             threading.Thread(target=_run, name=f"fuzz-{claimed.stem}", daemon=True).start()
 
 
+MUTATION_COMMAND = "/cf-mutation-full"
+# Distinct from COMMENT_MARKER: command receipts must never be confused with
+# PR fuzz-result comments (post_issue_comment creates, never edits — this
+# marker only keeps the two comment families identifiable).
+MUTATION_COMMAND_MARKER = "<!-- cf-mutation-command -->"
+_MUTATION_ENQUEUE_LOCK = threading.Lock()
+
+
+def mutation_queue_dir() -> Path:
+    """Queue consumed by mutation_worker.py (separate from the fuzz queue)."""
+    p = Path(env("MUTATION_QUEUE_DIR") or "/data/mutation_queue")
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def pending_forced_mutation_repos(mq: Path) -> set[str]:
+    """Repos with a FORCED mutation job already pending (US-010 dedupe).
+
+    Non-forced (nightly) jobs must not suppress a forced request: the
+    scheduler would skip an unchanged-SHA nightly job, and then the user's
+    forced run would never happen. Malformed queue files are skipped.
+    """
+    out: set[str] = set()
+    for path in mq.glob("job-*.json"):
+        try:
+            job = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(job, dict) or job.get("force") is not True:
+            continue
+        repo = str(job.get("repo") or "").strip().lower()
+        if repo:
+            out.add(repo)
+    return out
+
+
+def commenter_has_write(repo: str, username: str, token: str) -> bool | None:
+    """Collaborator permission check (write / maintain / admin pass).
+
+    None means the lookup itself failed — callers treat that as fail-closed so
+    a flaky API can never authorize a CPU-heavy run for an unknown user.
+    """
+    from urllib.parse import quote
+
+    url = f"{api_base()}/repos/{repo}/collaborators/{quote(username)}/permission"
+    try:
+        data = github_request("GET", url, token)
+    except Exception as exc:
+        log.error(
+            "permission lookup %s@%s failed: %s",
+            username,
+            repo,
+            sanitize_error_message(exc),
+        )
+        return None
+    permission = str((data or {}).get("permission") or "")
+    return permission in ("admin", "maintain", "write")
+
+
+def handle_issue_comment(payload: dict[str, Any]) -> tuple[int, str]:
+    """`/cf-mutation-full` on an installed repo's PR or issue (US-010).
+
+    Enqueues a forced full-scope job for the mutation worker. Authorization is
+    the collaborator-permission API (write+), fail-closed on lookup errors.
+    Bot senders are skipped before any token is minted; permission-rejections
+    reply once (deterministic), lookup failures stay silent in the log only.
+    The acknowledgement is posted from a daemon thread so webhook latency
+    stays inside GitHub's 10s delivery window.
+    """
+    if payload.get("action") != "created":
+        return 200, f"ignored action={payload.get('action')}"
+    issue = payload.get("issue") or {}
+    comment = payload.get("comment") or {}
+    repo = (payload.get("repository") or {}).get("full_name")
+    user_obj = comment.get("user") or {}
+    username = str(user_obj.get("login") or "")
+    body = str(comment.get("body") or "")
+    number = issue.get("number")
+    installation_id = (payload.get("installation") or {}).get("id")
+    if not repo or not username or number is None or not installation_id:
+        return 400, "missing repo/user/number/installation"
+
+    first_line = body.lstrip().splitlines()[0].strip() if body.strip() else ""
+    if first_line.split()[:1] != [MUTATION_COMMAND]:
+        return 200, "not a command"
+    # Bots (including our own replies triggering echo events) never mutate.
+    if str(user_obj.get("type") or "").lower() == "bot":
+        return 200, "ignored bot sender"
+    if repo.lower() in load_deny_set():
+        return 200, "denied"
+
+    is_pr = bool(issue.get("pull_request"))
+    surface = "pull request" if is_pr else "issue"
+    try:
+        token = installation_token(installation_id)
+    except Exception as exc:
+        log.error(
+            "mutation command token failed for %s#%s: %s",
+            repo,
+            number,
+            sanitize_error_message(exc),
+        )
+        return 502, "token failed"
+
+    def _reply(text: str) -> None:
+        try:
+            post_issue_comment(repo, number, f"{MUTATION_COMMAND_MARKER}\n{text}", token)
+        except Exception as exc:
+            log.error(
+                "mutation command reply on %s#%s failed: %s",
+                repo,
+                number,
+                sanitize_error_message(exc, token),
+            )
+
+    allowed = commenter_has_write(repo, username, token)
+    if allowed is False:
+        # Deterministic rejection: one receipt, the commenter knows why.
+        _reply(
+            f"`{MUTATION_COMMAND}` rejected: @{username} needs write access on `{repo}` "
+            "to trigger deep runs."
+        )
+        return 200, "rejected permissions"
+    if allowed is None:
+        # Transient lookup failure — stay silent in the thread, log only.
+        return 503, "permission lookup failed"
+
+    with _MUTATION_ENQUEUE_LOCK:
+        mq = mutation_queue_dir()
+        if repo.lower() in pending_forced_mutation_repos(mq):
+            _reply(
+                f"A forced deep mutation run for `{repo}` is already queued — ignoring the "
+                f"duplicate `{MUTATION_COMMAND}` from @{username}."
+            )
+            return 200, "already queued"
+        job = {
+            "kind": "mutation",
+            "scope": "full",
+            "force": True,
+            "repo": repo,
+            "target_id": re.sub(r"[^a-z0-9-]", "-", repo.split("/")[-1].lower()),
+            "trigger": {
+                "type": "slash-command",
+                "user": username,
+                "pull" if is_pr else "issue": int(number),
+            },
+        }
+        dest = mq / f"job-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}-{job['target_id']}-slash.json"
+        tmp = dest.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(job, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, dest)
+    log.info(
+        "mutation slash command by %s on %s#%s (%s) -> %s",
+        username,
+        repo,
+        number,
+        surface,
+        dest.name,
+    )
+    ack_text = (
+        f"Queued a deep mutation baseline for `{repo}` (default branch). The nightly worker "
+        f"runs forced jobs one-at-a-time with its configured budget; results land in "
+        f"`data/mutation_results/` on the farm host. Triggered by @{username}."
+    )
+    threading.Thread(
+        target=_reply,
+        args=(ack_text,),
+        daemon=True,
+    ).start()
+    return 202, "queued mutation run"
+
+
 def handle_pull_request(payload: dict[str, Any]) -> tuple[int, str]:
     action = payload.get("action")
     if action not in ("opened", "synchronize", "reopened"):
@@ -882,6 +1054,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if event == "pull_request":
                 code, msg = handle_pull_request(payload)
+            elif event == "issue_comment":
+                code, msg = handle_issue_comment(payload)
             elif event in ("installation", "installation_repositories"):
                 code, msg = handle_installation(payload)
             else:

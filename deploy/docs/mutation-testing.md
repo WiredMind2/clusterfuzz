@@ -50,15 +50,42 @@ wheel source: `score = (killed + timeout) / (total - skipped) * 100`.
   the SHA of its last result; unchanged repos are skipped entirely (logged).
   Only `budget_interrupted` runs re-enqueue on an unchanged SHA (mutmut
   resumes where it stopped).
-- **Manual full run** (operator or their agent):
-  ```bash
-  docker exec clusterfuzz-cf-mutation-worker \
-    python3 /opt/clusterfuzz/deploy/scripts/mutation_worker.py \
-    --enqueue-full WiredMind2/AnimeManager
-  ```
-  This writes a forced job that bypasses the unchanged-SHA skip (a full deep
-  baseline runs even for an unchanged repo). Dropping a raw job file with
-  `"force": true` into `MUTATION_QUEUE_DIR` is equivalent.
+
+### Triggering a deep run from GitHub: `/cf-mutation-full`
+
+Comment `/cf-mutation-full` (first token of the first line) on any installed
+repo's PR or issue. The GitHub App verifies the commenter has **write access**
+(collaborator-permission API — drive-by outsiders are rejected with a bot
+reply), enqueues a forced full-scope baseline, and acknowledges on the same
+thread. Duplicate commands while a run for that repo is already pending are
+acknowledged and ignored.
+
+For humans and agents alike:
+
+```bash
+gh pr comment 63 --repo WiredMind2/AnimeManager --body "/cf-mutation-full"
+# or on an issue:
+gh issue comment 12 --repo WiredMind2/AnimeManager --body "/cf-mutation-full"
+```
+
+**App requirement:** the App's webhook must subscribe to **Issue comments**
+(`issue_comment`). New Apps created from `deploy/github/app/app-manifest.yml`
+already include it; the existing App needs the checkbox flipped once
+(GitHub → Settings → Developer settings → GitHub Apps → ClusterFuzz Local →
+Permissions & events → Event subscriptions → Issue comments). Without it the
+command is a silent no-op.
+
+**Server-side alternative** (no GitHub round-trip):
+
+```bash
+docker exec clusterfuzz-cf-mutation-worker \
+  python3 /opt/clusterfuzz/deploy/scripts/mutation_worker.py \
+  --enqueue-full WiredMind2/AnimeManager
+```
+
+Both paths write the same forced job (`force: true`) to `MUTATION_QUEUE_DIR`,
+bypassing the unchanged-SHA skip. Dropping a raw job file with `"force": true`
+into that queue is equivalent.
 
 ## Enabling it
 

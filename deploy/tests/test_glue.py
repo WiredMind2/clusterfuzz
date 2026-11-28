@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -2109,6 +2110,236 @@ class MutationWorkerSkipTest(unittest.TestCase):
             self.assertTrue(job["force"])
             self.assertEqual(job["repo"], "WiredMind2/On")
             self.assertEqual(job["scope"], "full")
+
+
+class MutationSlashCommandTest(unittest.TestCase):
+    """US-010: /cf-mutation-full on issues/PRs -> forced mutation job."""
+
+    def _payload(
+        self,
+        *,
+        body="/cf-mutation-full",
+        user="william",
+        number=7,
+        is_pr=True,
+        action="created",
+        repo="WiredMind2/demo",
+        installation_id=5,
+    ):
+        return {
+            "action": action,
+            "repository": {"full_name": repo},
+            "installation": {"id": installation_id},
+            "issue": {"number": number, "pull_request": {"url": "x"} if is_pr else None},
+            "comment": {"user": {"login": user}, "body": body},
+        }
+
+    def _env(self, td):
+        return {
+            "MUTATION_QUEUE_DIR": str(Path(td) / "mq"),
+            "GITHUB_APP_DENY_LIST": str(Path(td) / "deny.txt"),
+        }
+
+    def test_command_enqueues_forced_job_and_acks(self):
+        with tempfile.TemporaryDirectory() as td:
+            comments: list[tuple] = []
+            acked = threading.Event()
+
+            def fake_post(repo, num, body, tok):
+                comments.append((repo, num, body))
+                acked.set()
+
+            with mock.patch.dict(os.environ, self._env(td)):
+                with mock.patch.object(
+                    github_app_server, "installation_token", return_value="tok"
+                ), mock.patch.object(
+                    github_app_server, "commenter_has_write", return_value=True
+                ), mock.patch.object(github_app_server, "post_issue_comment", side_effect=fake_post):
+                    code, msg = github_app_server.handle_issue_comment(self._payload())
+                    # the ack posts from a daemon thread: wait INSIDE the patch
+                    self.assertTrue(acked.wait(timeout=5), "ack must arrive (daemon thread)")
+            self.assertEqual((code, msg), (202, "queued mutation run"))
+            jobs = list((Path(td) / "mq").glob("job-*.json"))
+            self.assertEqual(len(jobs), 1)
+            job = json.loads(jobs[0].read_text(encoding="utf-8"))
+            self.assertTrue(job["force"])
+            self.assertEqual(job["scope"], "full")
+            self.assertEqual(job["repo"], "WiredMind2/demo")
+            self.assertEqual(job["trigger"]["user"], "william")
+            self.assertEqual(job["trigger"]["pull"], 7)
+            self.assertEqual(len(comments), 1)
+            self.assertIn("Queued a deep mutation baseline", comments[0][2])
+            # command receipts carry their own marker, never the PR-results one
+            self.assertIn("cf-mutation-command", comments[0][2])
+
+    def test_unauthorized_rejected_without_job(self):
+        with tempfile.TemporaryDirectory() as td:
+            comments: list[tuple] = []
+            with mock.patch.dict(os.environ, self._env(td)):
+                with mock.patch.object(
+                    github_app_server, "installation_token", return_value="tok"
+                ), mock.patch.object(
+                    github_app_server, "commenter_has_write", return_value=False
+                ), mock.patch.object(
+                    github_app_server,
+                    "post_issue_comment",
+                    side_effect=lambda repo, num, body, tok: comments.append(body),
+                ):
+                    code, msg = github_app_server.handle_issue_comment(self._payload())
+            self.assertEqual((code, msg), (200, "rejected permissions"))
+            self.assertEqual(list((Path(td) / "mq").glob("job-*.json")), [])
+            self.assertEqual(len(comments), 1)
+            self.assertIn("write access", comments[0])
+
+    def test_permission_lookup_failure_fails_closed_silently(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, self._env(td)):
+                with mock.patch.object(
+                    github_app_server, "installation_token", return_value="tok"
+                ), mock.patch.object(
+                    github_app_server, "commenter_has_write", return_value=None
+                ), mock.patch.object(
+                    github_app_server,
+                    "post_issue_comment",
+                    side_effect=AssertionError("lookup failures must not comment"),
+                ):
+                    code, msg = github_app_server.handle_issue_comment(self._payload())
+            self.assertEqual((code, msg), (503, "permission lookup failed"))
+            self.assertEqual(list((Path(td) / "mq").glob("job-*.json")), [])
+
+    def test_bot_senders_skipped_before_token(self):
+        with tempfile.TemporaryDirectory() as td:
+            payload = self._payload(user="some-bot[bot]")
+            payload["comment"]["user"]["type"] = "Bot"
+            with mock.patch.dict(os.environ, self._env(td)):
+                with mock.patch.object(
+                    github_app_server,
+                    "installation_token",
+                    side_effect=AssertionError("bots must not mint tokens"),
+                ):
+                    code, msg = github_app_server.handle_issue_comment(payload)
+            self.assertEqual((code, msg), (200, "ignored bot sender"))
+            self.assertEqual(list((Path(td) / "mq").glob("job-*.json")), [])
+
+    def test_non_command_comment_ignored_without_token(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, self._env(td)):
+                with mock.patch.object(
+                    github_app_server,
+                    "installation_token",
+                    side_effect=AssertionError("token must not be minted for non-commands"),
+                ):
+                    code, msg = github_app_server.handle_issue_comment(
+                        self._payload(body="looks fine to me", action="edited")
+                    )
+            self.assertEqual((code, msg), (200, "ignored action=edited"))
+            # a plain comment without the command is also a no-op
+            with mock.patch.dict(os.environ, self._env(td)):
+                code, msg = github_app_server.handle_issue_comment(
+                    self._payload(body="looks fine to me")
+                )
+            self.assertEqual((code, msg), (200, "not a command"))
+            self.assertEqual(list((Path(td) / "mq").glob("job-*.json")), [])
+
+    def test_command_not_first_token_ignored(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, self._env(td)):
+                code, msg = github_app_server.handle_issue_comment(
+                    self._payload(body="please run /cf-mutation-full")
+                )
+            self.assertEqual((code, msg), (200, "not a command"))
+
+    def test_duplicate_forced_pending_queue_skipped(self):
+        with tempfile.TemporaryDirectory() as td:
+            mq = Path(td) / "mq"
+            mq.mkdir(parents=True)
+            (mq / "job-1.json").write_text(
+                json.dumps(
+                    {"kind": "mutation", "repo": "WiredMind2/demo", "force": True}
+                ),
+                encoding="utf-8",
+            )
+            comments: list[tuple] = []
+            with mock.patch.dict(os.environ, self._env(td)):
+                with mock.patch.object(
+                    github_app_server, "installation_token", return_value="tok"
+                ), mock.patch.object(
+                    github_app_server, "commenter_has_write", return_value=True
+                ), mock.patch.object(
+                    github_app_server,
+                    "post_issue_comment",
+                    side_effect=lambda repo, num, body, tok: comments.append(body),
+                ):
+                    code, msg = github_app_server.handle_issue_comment(self._payload())
+            self.assertEqual((code, msg), (200, "already queued"))
+            self.assertEqual(len(list(mq.glob("job-*.json"))), 1)
+            self.assertIn("already queued", comments[0])
+
+    def test_non_forced_pending_job_does_not_suppress(self):
+        # A nightly (non-forced) job pending for the repo must not swallow a
+        # forced request: the scheduler would skip that nightly job on an
+        # unchanged SHA, and the user's forced run would never happen.
+        with tempfile.TemporaryDirectory() as td:
+            mq = Path(td) / "mq"
+            mq.mkdir(parents=True)
+            (mq / "job-1.json").write_text(
+                json.dumps({"kind": "mutation", "repo": "WiredMind2/demo", "force": False}),
+                encoding="utf-8",
+            )
+            acked = threading.Event()
+            with mock.patch.dict(os.environ, self._env(td)):
+                with mock.patch.object(
+                    github_app_server, "installation_token", return_value="tok"
+                ), mock.patch.object(
+                    github_app_server, "commenter_has_write", return_value=True
+                ), mock.patch.object(
+                    github_app_server,
+                    "post_issue_comment",
+                    side_effect=lambda repo, num, body, tok: acked.set(),
+                ):
+                    code, msg = github_app_server.handle_issue_comment(self._payload())
+                    self.assertTrue(acked.wait(timeout=5))
+            self.assertEqual((code, msg), (202, "queued mutation run"))
+            self.assertEqual(len(list(mq.glob("job-*.json"))), 2)
+
+    def test_deny_list_repo_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            deny = Path(td) / "deny.txt"
+            deny.write_text("WiredMind2/Noisy\n", encoding="utf-8")
+            envs = self._env(td)
+            envs["GITHUB_APP_DENY_LIST"] = str(deny)
+            with mock.patch.dict(os.environ, envs):
+                with mock.patch.object(
+                    github_app_server,
+                    "installation_token",
+                    side_effect=AssertionError("deny-listed repo must not mint tokens"),
+                ):
+                    code, msg = github_app_server.handle_issue_comment(
+                        self._payload(repo="WiredMind2/Noisy")
+                    )
+            self.assertEqual((code, msg), (200, "denied"))
+
+    def test_commenter_has_write_unit(self):
+        with mock.patch.object(
+            github_app_server,
+            "github_request",
+            return_value={"permission": "admin"},
+        ):
+            self.assertTrue(
+                github_app_server.commenter_has_write("o/r", "u", "tok")
+            )
+        with mock.patch.object(
+            github_app_server,
+            "github_request",
+            return_value={"permission": "read"},
+        ):
+            self.assertFalse(github_app_server.commenter_has_write("o/r", "u", "tok"))
+        with mock.patch.object(
+            github_app_server,
+            "github_request",
+            side_effect=RuntimeError("boom"),
+        ):
+            self.assertIsNone(github_app_server.commenter_has_write("o/r", "u", "tok"))
 
 
 if __name__ == "__main__":

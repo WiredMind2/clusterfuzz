@@ -13,6 +13,7 @@ Index of work items for the clusterfuzz farm (deploy glue).
 - [US-007: Quick PR pass with bounded runtime](items/US-007.md) — In progress (implemented; live verification partial)
 - [US-008: Skip unchanged repos in the nightly schedule](items/US-008.md) — In progress (implemented; live verification partial)
 - [US-009: Manual full-run trigger](items/US-009.md) — In progress (implemented; live verification partial)
+- [US-010: Trigger deep runs from GitHub via /cf-mutation-full](items/US-010.md) — In progress (implemented; needs App `issue_comment` subscription + pilot)
 
 ## Epics / icebox
 
