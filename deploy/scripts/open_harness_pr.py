@@ -142,6 +142,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--from-dir", type=Path, default=None)
     parser.add_argument("--title", default="")
     parser.add_argument("--body", default="")
+    parser.add_argument(
+        "--body-extra",
+        default="",
+        help="Appended to the PR body (e.g. mutation evidence) for new PRs",
+    )
     parser.add_argument("--trigger-pr", default=env("PR_NUMBER") or "")
     parser.add_argument("--short-sha", default=(env("GITHUB_SHA") or "head")[:7])
     parser.add_argument(
@@ -253,6 +258,8 @@ def main(argv: list[str] | None = None) -> int:
             "Timed PR fuzz will run once a harness is on the default branch "
             "(and on this harness PR itself).\n"
         )
+    if args.body_extra.strip():
+        body = body.rstrip() + "\n\n" + args.body_extra.strip() + "\n"
 
     log(f"committing {len(files)} file(s), deleting {len(deletes)} to {branch} (base={base})")
     commit_files_branch(

@@ -1,0 +1,26 @@
+# Nightly mutation baseline worker (mutmut wrapper). mutmut itself is installed
+# per-repo at job time into the repo venv (pinned by MUTMUT_VERSION), so this
+# image only carries git + python + the App-auth helper deps.
+# deploy/ is bind-mounted read-only at runtime.
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    DEPLOY_DIR=/opt/clusterfuzz/deploy
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git \
+      ca-certificates \
+      curl \
+      python3 \
+      python3-venv \
+      python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+
+# PyJWT for github_app_auth (installation tokens for private target repos);
+# mutmut runs inside each target repo's own venv.
+RUN pip3 install --no-cache-dir --break-system-packages 'PyJWT[crypto]>=2.8'
+
+WORKDIR /opt/clusterfuzz/deploy
+CMD ["python3", "/opt/clusterfuzz/deploy/scripts/mutation_worker.py"]

@@ -70,6 +70,7 @@ Demo target: `deploy/demo/` + `scripts/ingest_build.sh`. App docs: [github-app.m
 | [github-app.md](github-app.md) | Preferred: GitHub App + host cloudflared (`fuzzing.tetrazero.com`) |
 | [github-integration.md](github-integration.md) | Actions fallback: runner registration, thin caller → reusable job, comments |
 | [multi-repo.md](multi-repo.md) | App-first `cf_enable_repo.sh` + optional `--with-actions` |
+| [mutation-testing.md](mutation-testing.md) | Nightly mutmut baseline worker, PR mutation score section, LLM mutants/triage |
 | [implemented.md](implemented.md) | Inventory of what shipped / is running |
 | [limitations.md](limitations.md) | GCP gaps, local-mode limits, GitHub gaps, future work |
 | [`../status/BOOTSTRAP_STATUS.md`](../status/BOOTSTRAP_STATUS.md) | Last bootstrap verification + port notes |
@@ -85,7 +86,8 @@ clusterfuzz/
     docker-compose.github-app.yml
     docker-compose.runner.yml
     docker-compose.llm-worker.yml
-    docker/                      # Dockerfile.server|.bot|.runner|.github-app|.llm-worker
+    docker-compose.mutation.yml  # optional nightly mutmut baseline worker
+    docker/                      # Dockerfile.server|.bot|.runner|.github-app|.llm-worker|.mutation
     env/                         # *.env.example (+ gitignored runtime *.env)
     github/
       app/                       # deny list, app manifest, key (gitignored)

@@ -42,6 +42,72 @@ def pick_name(repo_root: Path, base: str, head: str) -> str:
     return pick_harness_stem(repo_root, base, head)
 
 
+def build_mutation_evidence(repo_root: Path, out_dir: Path, base: str, head: str) -> str:
+    """Diff-scoped mutation evidence line for the harness PR body.
+
+    Opt-in via MUTATION_HARNESS_EVIDENCE=1 (target YAML mutation.gate). Fail-
+    open: any problem yields an honest one-line note instead of a score.
+    """
+    budget_s = env("MUTATION_EVIDENCE_BUDGET_S") or "240"
+    evidence_path = out_dir / "mutation_harness_evidence.json"
+    try:
+        changed = subprocess.run(
+            ["git", "-C", str(repo_root), "diff", "--name-only", f"{base}...{head}" if base else head, "--", "*.py"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        ).stdout
+        files = [line.strip() for line in changed.splitlines() if line.strip()]
+        if not files:
+            return "Mutation evidence: no changed Python modules in this PR."
+        from mutation_score import module_wildcards_from_files
+
+        wildcards = module_wildcards_from_files(files)
+        if not wildcards:
+            return "Mutation evidence: changed files contain no mutable Python modules."
+        changed_json = out_dir / "changed_py_evidence.json"
+        changed_json.write_text(json.dumps(files), encoding="utf-8")
+        subprocess.run(
+            [
+                sys.executable,
+                str(_SCRIPTS / "mutation_score.py"),
+                "--repo-root",
+                str(repo_root),
+                "--changed-json",
+                str(changed_json),
+                "--budget-s",
+                budget_s,
+                "--out",
+                str(evidence_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=float(budget_s) + 300,
+            check=False,
+        )
+        if not evidence_path.is_file():
+            return "Mutation evidence unavailable (mutation run produced no report)."
+        report = json.loads(evidence_path.read_text(encoding="utf-8"))
+        status = report.get("status")
+        if status == "no_tests":
+            return "Mutation evidence: repo has no pytest `tests/` directory — nothing to score."
+        if status != "ok":
+            return f"Mutation evidence unavailable (status: {status})."
+        counters = report.get("counters") or {}
+        partial = ""
+        if report.get("interrupted_by_budget"):
+            partial = f", partial {report.get('partial_score')}%"
+        return (
+            f"Mutation evidence for {', '.join(f'`{w}`' for w in wildcards)}: "
+            f"score {report.get('score')}%{partial} "
+            f"({counters.get('killed', 0)} killed / {counters.get('survived', 0)} survived / "
+            f"{counters.get('timeout', 0)} timeout, mutmut {report.get('engine_version')})"
+        )
+    except (subprocess.SubprocessError, OSError, json.JSONDecodeError) as exc:
+        return f"Mutation evidence unavailable ({exc.__class__.__name__})."
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", choices=("atheris", "libfuzzer"), required=True)
@@ -141,6 +207,11 @@ def main(argv: list[str] | None = None) -> int:
         "--title",
         f"chore: add ClusterFuzz harness ({slug_from_repo(args.repo)})",
     ]
+    if env("MUTATION_HARNESS_EVIDENCE") == "1" and args.engine == "atheris":
+        log("collecting mutation evidence (MUTATION_HARNESS_EVIDENCE=1)")
+        evidence = build_mutation_evidence(repo_root, out_dir, args.base, args.head)
+        log(f"evidence: {evidence}")
+        open_cmd.extend(["--body-extra", "## Mutation evidence\n\n" + evidence])
     if args.open_pr and args.engine == "atheris":
         new_names = {p.name for p in (out_dir / "fuzz").glob("*_fuzzer.py")}
         deletes = [

@@ -241,6 +241,19 @@ def apply_target_to_environ(cfg: dict[str, Any], environ: dict[str, str] | None 
         set_if_empty("LLM_FUZZ_BG_ENABLED", "1")
     set_if_empty("LLM_FUZZ_BG_SECONDS", llm.get("bg_seconds"))
 
+    # Opt-in mutation testing (PR-time diff-scoped runs; nightly is read
+    # directly from the YAML by mutation_worker).
+    mutation = cfg.get("mutation") if isinstance(cfg.get("mutation"), dict) else {}
+    if mutation.get("enabled") is True:
+        set_if_empty("MUTATION_PR_ENABLED", "1")
+    elif mutation.get("enabled") is False:
+        set_if_empty("MUTATION_PR_ENABLED", "0")
+    set_if_empty("MUTATION_PR_SECONDS", mutation.get("seconds"))
+    if mutation.get("llm_mutants") is True:
+        set_if_empty("MUTATION_LLM_MUTANTS", "1")
+    if mutation.get("gate") is True:
+        set_if_empty("MUTATION_HARNESS_EVIDENCE", "1")
+
     harnesses = cfg.get("harnesses")
     if isinstance(harnesses, list) and harnesses:
         # Import locally to avoid circular imports at module load for tests.

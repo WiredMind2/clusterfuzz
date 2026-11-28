@@ -969,5 +969,729 @@ class LlmScaffoldTest(unittest.TestCase):
             self.assertFalse(sc.needs_bootstrap(repo))
 
 
+class MutationScoreHelpersTest(unittest.TestCase):
+    """Pure-function coverage for mutation_score.py (mutmut 3.8.1 formats)."""
+
+    def test_compute_score_matches_mutmut_badge_formula(self):
+        import mutation_score as ms
+
+        # (killed + timeout) / (total - skipped) * 100  — mutmut badge()
+        self.assertEqual(ms.compute_score({"killed": 7, "timeout": 1, "total": 10, "skipped": 2}), 100.0)
+        self.assertEqual(ms.compute_score({"killed": 6, "timeout": 0, "total": 10, "skipped": 0}), 60.0)
+        self.assertIsNone(ms.compute_score({"killed": 3, "total": 0, "skipped": 0}))
+        self.assertIsNone(ms.compute_score({"killed": 3, "total": 5, "skipped": 5}))
+
+    def test_parse_cicd_stats(self):
+        import mutation_score as ms
+
+        counters = ms.parse_cicd_stats(
+            json.dumps({"killed": 4, "survived": 2, "total": 8, "skipped": 1, "timeout": 1, "bogus": 99})
+        )
+        self.assertEqual(counters["killed"], 4)
+        self.assertEqual(counters["survived"], 2)
+        self.assertEqual(counters["timeout"], 1)
+        self.assertEqual(counters["no_tests"], 0)  # missing keys default to 0
+        self.assertNotIn("bogus", counters)
+        self.assertEqual(ms.parse_cicd_stats("not json"), {})
+        self.assertEqual(ms.parse_cicd_stats("[]"), {})
+
+    def test_parse_results_text_and_counts(self):
+        import mutation_score as ms
+
+        text = (
+            "    pkg.mod.func__mutmut_1: survived\n"
+            "    pkg.mod.func__mutmut_2: killed\n"
+            "    pkg.mod.other__mutmut_3: timeout\n"
+            "    pkg.mod.other__mutmut_4: suspicious\n"
+            "    not-a-mutant-line\n"
+            "    bad key line: survived\n"
+        )
+        pairs = ms.parse_results_text(text)
+        self.assertEqual(
+            pairs,
+            [
+                ("pkg.mod.func__mutmut_1", "survived"),
+                ("pkg.mod.func__mutmut_2", "killed"),
+                ("pkg.mod.other__mutmut_3", "timeout"),
+                ("pkg.mod.other__mutmut_4", "suspicious"),
+            ],
+        )
+        self.assertEqual(ms.survivors_from_results_text(text), ["pkg.mod.func__mutmut_1"])
+        counts = ms.status_counts_from_results(text)
+        self.assertEqual(counts, {"survived": 1, "killed": 1, "timeout": 1, "suspicious": 1})
+        # partial score: (killed + timeout) / final-status mutants
+        self.assertEqual(ms.compute_partial_score(counts), 50.0)
+        self.assertIsNone(ms.compute_partial_score({}))
+
+    def test_module_wildcards_and_path_globs(self):
+        import mutation_score as ms
+
+        files = [
+            "shared/security.py",
+            "src/tools/parser.py",
+            "pkg/__init__.py",
+            "README.md",
+            "app\\win\\path.py",
+        ]
+        self.assertEqual(
+            ms.module_wildcards_from_files(files),
+            ["shared.security*", "tools.parser*", "app.win.path*"],
+        )
+        self.assertEqual(
+            ms.path_globs_from_files(files),
+            ["shared/security.py", "src/tools/parser.py", "app/win/path.py"],
+        )
+
+    def test_inject_config_creates_and_restores_setup_cfg(self):
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            restore, notes = ms.inject_mutmut_config(
+                repo, {"only_mutate": ["a/b.py"], "timeout_multiplier": 2.0}
+            )
+            self.assertIsNotNone(restore)
+            cfg = (repo / "setup.cfg").read_text(encoding="utf-8")
+            self.assertIn("[mutmut]", cfg)
+            self.assertIn("a/b.py", cfg)
+            restore()
+            self.assertFalse((repo / "setup.cfg").exists())
+            self.assertEqual(notes, [])
+
+    def test_inject_config_appends_setup_cfg_and_restores(self):
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            original = b"[metadata]\nname = demo\n"
+            (repo / "setup.cfg").write_bytes(original)
+            restore, _notes = ms.inject_mutmut_config(repo, {"only_mutate": ["a.py"]})
+            self.assertIsNotNone(restore)
+            self.assertIn("[mutmut]", (repo / "setup.cfg").read_text(encoding="utf-8"))
+            restore()
+            self.assertEqual((repo / "setup.cfg").read_bytes(), original)
+
+    def test_inject_config_respects_existing_sections(self):
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "setup.cfg").write_text("[mutmut]\nonly_mutate = x.py\n", encoding="utf-8")
+            restore, notes = ms.inject_mutmut_config(repo, {"only_mutate": ["a.py"]})
+            self.assertIsNone(restore)
+            self.assertTrue(any("respected" in n for n in notes))
+
+    def test_inject_config_pyproject_append_validated_and_restored(self):
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            original = b"[project]\nname = 'demo'\n\n[tool.black]\nline-length = 100\n"
+            (repo / "pyproject.toml").write_bytes(original)
+            restore, notes = ms.inject_mutmut_config(repo, {"only_mutate": ["a/b.py"]})
+            self.assertIsNotNone(restore)
+            text = (repo / "pyproject.toml").read_text(encoding="utf-8")
+            self.assertIn("[tool.mutmut]", text)
+            self.assertTrue(ms._tomllib_ok(text, expect_only_mutate=True))
+            restore()
+            self.assertEqual((repo / "pyproject.toml").read_bytes(), original)
+            self.assertEqual(notes, [])
+
+    def test_inject_config_pyproject_existing_section_respected_with_safety_check(self):
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "pyproject.toml").write_text(
+                "[tool.mutmut]\nonly_mutate = ['a.py']\n", encoding="utf-8"
+            )
+            restore, notes = ms.inject_mutmut_config(repo, {"only_mutate": ["b.py"]})
+            self.assertIsNone(restore)
+            self.assertTrue(any("respected" in n for n in notes))
+            # safe mutants_dir -> no extra note
+            self.assertFalse(any("unsafe" in n for n in notes))
+            (repo / "pyproject.toml").write_text(
+                "[tool.mutmut]\nmutants_dir = '/etc/evil'\n", encoding="utf-8"
+            )
+            restore2, notes2 = ms.inject_mutmut_config(repo, {"only_mutate": ["b.py"]})
+            self.assertIsNone(restore2)
+            self.assertTrue(any("unsafe" in n for n in notes2))
+
+    def test_inject_config_pyproject_wins_over_setup_cfg(self):
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            setup_original = b"[metadata]\nname = demo\n"
+            (repo / "setup.cfg").write_bytes(setup_original)
+            (repo / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+            restore, _notes = ms.inject_mutmut_config(repo, {"only_mutate": ["a.py"]})
+            self.assertIsNotNone(restore)
+            # setup.cfg must be untouched; pyproject carries the section
+            self.assertEqual((repo / "setup.cfg").read_bytes(), setup_original)
+            self.assertIn("[tool.mutmut]", (repo / "pyproject.toml").read_text(encoding="utf-8"))
+            restore()
+
+    def test_inject_config_degrades_on_untomlable_pyproject(self):
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            # missing closing bracket -> candidate cannot parse -> degraded, untouched
+            bad = b"[project\nname = 'demo'\n"
+            (repo / "pyproject.toml").write_bytes(bad)
+            restore, notes = ms.inject_mutmut_config(repo, {"only_mutate": ["a.py"]})
+            self.assertIsNone(restore)
+            self.assertTrue(any("degraded" in n or "validation" in n for n in notes))
+            self.assertEqual((repo / "pyproject.toml").read_bytes(), bad)
+
+
+class MutationLlmMutantsTest(unittest.TestCase):
+    def _repo_with_module(self, repo: Path) -> Path:
+        pkg = repo / "shared"
+        pkg.mkdir(parents=True)
+        (pkg / "calc.py").write_text(
+            "def add(a, b):\n    return a + b\n\n\ndef cap(v):\n    if v > 10:\n        return 10\n    return v\n",
+            encoding="utf-8",
+        )
+        return pkg / "calc.py"
+
+    def test_apply_and_restore_roundtrip(self):
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            target = self._repo_with_module(repo)
+            entry = {"file": "shared/calc.py", "old": "a + b", "new": "a - b"}
+            reason, original = ms.apply_llm_mutant(repo, entry)
+            self.assertIsNone(reason)
+            self.assertIsNotNone(original)
+            self.assertIn("a - b", target.read_text(encoding="utf-8"))
+            target.write_bytes(original)
+            self.assertIn("a + b", target.read_text(encoding="utf-8"))
+            self.assertNotIn("a - b", target.read_text(encoding="utf-8"))
+            # restore-by-bytes is safe even when `new` already occurs elsewhere
+            dup = repo / "shared" / "dup.py"
+            dup.write_text("y = a - b\nz = a + b\n", encoding="utf-8")
+            entry2 = {"file": "shared/dup.py", "old": "z = a + b", "new": "z = a - b"}
+            reason2, original2 = ms.apply_llm_mutant(repo, entry2)
+            self.assertIsNone(reason2)
+            self.assertEqual(dup.read_text(encoding="utf-8").count("a - b"), 2)
+            dup.write_bytes(original2)
+            self.assertEqual(dup.read_text(encoding="utf-8"), "y = a - b\nz = a + b\n")
+
+    def test_apply_rejects_invalid_mutants(self):
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            self._repo_with_module(repo)
+            cases = [
+                {"file": "../outside.py", "old": "x", "new": "y"},
+                {"file": "shared/missing.py", "old": "x", "new": "y"},
+                {"file": "shared/calc.py", "old": "", "new": "y"},
+            ]
+            for entry in cases:
+                reason, _original = ms.apply_llm_mutant(repo, entry)
+                self.assertIsNotNone(reason, entry)
+            # non-unique anchor
+            dup = repo / "shared" / "dup.py"
+            dup.write_text("f()\nf()\n", encoding="utf-8")
+            reason, _ = ms.apply_llm_mutant(repo, {"file": "shared/dup.py", "old": "f()", "new": "g()"})
+            self.assertIsNotNone(reason)
+            self.assertEqual(dup.read_text(encoding="utf-8"), "f()\nf()\n")
+            # candidate that breaks syntax
+            entry = {"file": "shared/calc.py", "old": "return a + b", "new": "return a + +"}
+            reason, _ = ms.apply_llm_mutant(repo, entry)
+            self.assertIsNotNone(reason)
+            self.assertIn("a + b", (repo / "shared" / "calc.py").read_text(encoding="utf-8"))
+
+    def test_main_no_tests_smoke(self):
+        # Regression guard: main() must actually run (argparse import, report
+        # write) and report no_tests for a repo without pytest tests.
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            rc = ms.main(["--repo-root", str(repo), "--artifact-dir", str(repo)])
+            self.assertEqual(rc, 0)
+            report = json.loads((repo / "mutation.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "no_tests")
+
+    def test_find_or_create_venv_installs_repo_deps(self):
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "requirements.txt").write_text("pyyaml\n", encoding="utf-8")
+            (repo / "setup.py").write_text("from setuptools import setup\nsetup(name='demo')\n", encoding="utf-8")
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.dict(os.environ, {"MUTMUT_VERSION": "3.8.1"}):
+                with mock.patch.object(ms, "_run_cmd", side_effect=fake_run):
+                    venv_python, notes = ms.find_or_create_venv(repo)
+            self.assertTrue(venv_python.replace("\\", "/").endswith(".venv-mutation/bin/python"))
+            flat = [x for cmd in calls for x in cmd]
+            self.assertIn("mutmut==3.8.1", flat)
+            self.assertIn("-r", flat)
+            self.assertIn("-e", flat)
+
+    def test_run_llm_mutants_counts_and_baseline_gate(self):
+        import mutation_score as ms
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            self._repo_with_module(repo)
+            mutants = [
+                {"file": "shared/calc.py", "old": "a + b", "new": "a - b"},  # killed (pytest fails)
+                {"file": "shared/calc.py", "old": "v > 10", "new": "v >= 10"},  # survives
+                {"file": "shared/calc.py", "old": "return v", "new": "ret v"},  # invalid
+            ]
+            real_run = ms._run_cmd
+
+            def fake_run(cmd, **kwargs):
+                # Decide by the on-disk mutated content, exactly like real pytest
+                cwd = Path(kwargs.get("cwd") or ".")
+                module = cwd / "shared" / "calc.py"
+                if kwargs.get("timeout_s") == 30:
+                    return subprocess.CompletedProcess(cmd, 0, "", "")  # baseline passes
+                try:
+                    text = module.read_text(encoding="utf-8")
+                except OSError:
+                    return subprocess.CompletedProcess(cmd, 1, "", "")
+                if "a - b" in text:
+                    return subprocess.CompletedProcess(cmd, 1, "", "")  # mutant detected
+                return subprocess.CompletedProcess(cmd, 0, "", "")  # mutant survived
+
+            with mock.patch.object(ms, "_run_cmd", side_effect=fake_run):
+                summary = ms.run_llm_mutants(
+                    "python", repo, mutants, per_mutant_timeout_s=60, baseline_timeout_s=30
+                )
+            self.assertEqual(summary["killed"], 1)
+            self.assertEqual(summary["survived"], 1)
+            self.assertEqual(summary["invalid"], 1)
+            self.assertEqual(summary["executed"], 2)
+            self.assertFalse(summary["baseline_failed"])
+            # timeout counts as killed
+            def timeout_run(cmd, **kwargs):
+                if kwargs.get("timeout_s") == 60:
+                    raise subprocess.TimeoutExpired(cmd, 60)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(ms, "_run_cmd", side_effect=timeout_run):
+                summary = ms.run_llm_mutants(
+                    "python", repo, mutants[:1], per_mutant_timeout_s=60, baseline_timeout_s=30
+                )
+            self.assertEqual(summary["killed"], 1)
+            # baseline failure short-circuits
+            def failing_baseline(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+
+            with mock.patch.object(ms, "_run_cmd", side_effect=failing_baseline):
+                summary = ms.run_llm_mutants(
+                    "python", repo, mutants, per_mutant_timeout_s=60, baseline_timeout_s=30
+                )
+            self.assertTrue(summary["baseline_failed"])
+            self.assertEqual(summary["executed"], 0)
+            # file restored to original after everything
+            self.assertIn("a + b", (repo / "shared" / "calc.py").read_text(encoding="utf-8"))
+
+    def test_render_separates_llm_counts_from_mutmut_score(self):
+        import mutation_score as ms
+
+        report = {
+            "status": "ok",
+            "score": 75.0,
+            "engine_version": "3.8.1",
+            "counters": {"killed": 3, "survived": 1, "total": 4},
+            "llm_mutants": {"generated": 2, "killed": 1, "survived": 1, "invalid": 0},
+            "survivors": [{"key": "k1", "path": "a.py", "diff": "--- a/a.py\n+ x"}],
+            "triage": [{"key": "k1", "label": "actionable", "reason": "assert missing on cap"}],
+            "degraded": [],
+        }
+        # score must come only from counters, never from llm_mutants
+        self.assertEqual(report["score"], ms.compute_score(report["counters"]))
+        md = ms.render_mutation_section(report)
+        self.assertIn("score 75.0%", md)
+        self.assertIn("LLM mutants: 1 killed / 1 survived / 0 invalid (of 2)", md)
+        self.assertIn("a.py", md)
+        self.assertIn("actionable", md)
+
+    def test_render_statuses_and_sanitization(self):
+        import mutation_score as ms
+
+        self.assertIn("no pytest", ms.render_mutation_section({"status": "no_tests"}))
+        self.assertIn("no mutable Python modules", ms.render_mutation_section({"status": "no_mutants"}))
+        self.assertIn("stage failed", ms.render_mutation_section({"status": "error", "error": "boom"}))
+        self.assertEqual(ms.render_mutation_section({"status": "disabled"}), "")
+        partial = {
+            "status": "ok",
+            "score": 40.0,
+            "interrupted_by_budget": True,
+            "partial_score": 66.7,
+            "counters": {"total": 10, "killed": 4},
+            "status_counts": {"killed": 4, "survived": 1, "timeout": 1},
+        }
+        md = ms.render_mutation_section(partial)
+        self.assertIn("partial (6/10 checked", md)
+        self.assertIn("66.7%", md)
+        # @handles neutralized and long reasons capped
+        self.assertEqual(ms.sanitize_llm_line("ping @alice now"), "ping `@alice` now")
+        long = ms.sanitize_llm_line("x" * 400)
+        self.assertLessEqual(len(long), 300)
+        self.assertTrue(long.endswith("…"))
+
+
+class MutationTargetConfigTest(unittest.TestCase):
+    def test_mutation_section_exported_to_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "demo.yaml"
+            path.write_text(
+                """
+id: demo
+github: WiredMind2/demo
+engine: atheris
+mutation:
+  enabled: true
+  seconds: 120
+  llm_mutants: true
+  gate: true
+""".lstrip(),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"CLUSTERFUZZ_TARGETS_DIR": td}):
+                cfg = load_target_config.find_target(github_repo="WiredMind2/demo")
+            self.assertIsNotNone(cfg)
+            assert cfg is not None
+            env = load_target_config.apply_target_to_environ(cfg, {})
+            self.assertEqual(env.get("MUTATION_PR_ENABLED"), "1")
+            self.assertEqual(env.get("MUTATION_PR_SECONDS"), "120")
+            self.assertEqual(env.get("MUTATION_LLM_MUTANTS"), "1")
+            self.assertEqual(env.get("MUTATION_HARNESS_EVIDENCE"), "1")
+
+    def test_mutation_disabled_and_absent(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "demo.yaml"
+            path.write_text("id: demo\ngithub: WiredMind2/demo\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"CLUSTERFUZZ_TARGETS_DIR": td}):
+                cfg = load_target_config.find_target(github_repo="WiredMind2/demo")
+            env = load_target_config.apply_target_to_environ(cfg or {}, {})
+            self.assertNotIn("MUTATION_PR_ENABLED", env)
+            path.write_text("id: demo\ngithub: WiredMind2/demo\nmutation:\n  enabled: false\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"CLUSTERFUZZ_TARGETS_DIR": td}):
+                cfg = load_target_config.find_target(github_repo="WiredMind2/demo")
+            env = load_target_config.apply_target_to_environ(cfg or {}, {})
+            self.assertEqual(env.get("MUTATION_PR_ENABLED"), "0")
+
+
+class PublishMutationSectionTest(unittest.TestCase):
+    def test_augment_includes_mutation_between_inferred_and_setup(self):
+        base = "ClusterFuzz local review"
+        body = publish_findings.augment_review_body(
+            base,
+            review={"status": "ok", "findings": []},
+            setup_note="Setup note here.",
+            mutation_md="## Mutation\n\n**Mutation score 80.0%**",
+        )
+        inferred = body.index("## Inferred")
+        mutation = body.index("## Mutation")
+        setup = body.index("Setup note here.")
+        self.assertLess(inferred, mutation)
+        self.assertLess(mutation, setup)
+
+    def test_augment_without_mutation_keeps_prior_shape(self):
+        body = publish_findings.augment_review_body(
+            "b", review={"status": "ok", "findings": []}
+        )
+        self.assertNotIn("## Mutation", body)
+
+
+class LlmMutantGenerateTest(unittest.TestCase):
+    DIFF = """diff --git a/shared/calc.py b/shared/calc.py
+--- a/shared/calc.py
++++ b/shared/calc.py
+@@ -1,3 +1,4 @@
+ def add(a, b):
++    a = int(a)
+     return a + b
+"""
+
+    def test_changed_python_from_diff(self):
+        import llm_mutant_generate as gen
+
+        changed = gen.changed_python_from_diff(self.DIFF)
+        self.assertEqual([p for p, _ in changed], ["shared/calc.py"])
+        self.assertEqual(changed[0][1], {2})
+
+    def test_select_expressions_prefers_changed_lines(self):
+        import llm_mutant_generate as gen
+
+        src = "def add(a, b):\n    return a + b\n"
+        exprs = gen.select_expressions(src, {2}, cap=5)
+        self.assertIn("a + b", exprs)
+
+    def test_parse_placeholder_reply(self):
+        import llm_mutant_generate as gen
+
+        self.assertEqual(
+            gen.parse_placeholder_reply('{"PLACEHOLDER_1": ["a - b"]}', ["PLACEHOLDER_1"]),
+            {"PLACEHOLDER_1": ["a - b"]},
+        )
+        self.assertEqual(gen.parse_placeholder_reply("no json here", ["PLACEHOLDER_1"]), {})
+        # fenced JSON
+        self.assertEqual(
+            gen.parse_placeholder_reply('```json\n{"PLACEHOLDER_1": ["x"]}\n```', ["PLACEHOLDER_1"]),
+            {"PLACEHOLDER_1": ["x"]},
+        )
+
+    def test_generate_for_file_validates_candidates(self):
+        import llm_mutant_generate as gen
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "shared").mkdir()
+            (repo / "shared" / "calc.py").write_text(
+                "def add(a, b):\n    return a + b\n", encoding="utf-8"
+            )
+            reply = json.dumps({"PLACEHOLDER_1": ["a - b", "a + +"]})
+            with mock.patch.object(gen, "chat", return_value=reply):
+                mutants, notes = gen.generate_for_file(
+                    repo,
+                    "shared/calc.py",
+                    {2},
+                    provider_label_text="LLM",
+                    max_expr=3,
+                    max_mutants_per_file=5,
+                )
+            self.assertEqual(mutants, [{"file": "shared/calc.py", "old": "a + b", "new": "a - b"}])
+            self.assertEqual(len(notes), 1)  # the non-parsing candidate is rejected
+
+    def test_main_disabled_or_missing_diff(self):
+        import llm_mutant_generate as gen
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "llm_mutants.json"
+            with mock.patch.dict(os.environ, {"LLM_MUTANT_GEN_ENABLED": "0"}):
+                rc = gen.main(["--repo-root", td, "--out", str(out)])
+            self.assertEqual(rc, 0)
+            data = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(data["mutants"], [])
+            self.assertFalse(data["enabled"])
+            out.unlink()
+            rc = gen.main(["--repo-root", td, "--out", str(out)])
+            self.assertEqual(rc, 0)
+            data = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(data["mutants"], [])
+
+
+class LlmMutantTriageTest(unittest.TestCase):
+    def test_classify_survivor(self):
+        import llm_mutant_triage as tri
+
+        verdict = tri.classify_survivor('{"label": "actionable", "reason": "no assert on cap"}')
+        self.assertEqual(verdict, {"label": "actionable", "reason": "no assert on cap"})
+        fallback = tri.classify_survivor("I think this is likely-equivalent because both branches return")
+        self.assertEqual(fallback["label"], "likely-equivalent")
+        self.assertEqual(
+            tri.classify_survivor("garbage"), {"label": "unclassified", "reason": "model reply not understood"}
+        )
+
+    def test_main_skips_and_fails_open(self):
+        import llm_mutant_triage as tri
+
+        with tempfile.TemporaryDirectory() as td:
+            artifact = Path(td)
+            report = artifact / "mutation.json"
+            report.write_text(json.dumps({"status": "ok", "survivors": []}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"ARTIFACT_DIR": str(artifact)}):
+                self.assertEqual(tri.main(), 0)
+            self.assertFalse((artifact / "mutation_triage.md").is_file())
+            # disabled
+            report.write_text(
+                json.dumps({"status": "ok", "survivors": [{"key": "k"}]}), encoding="utf-8"
+            )
+            with mock.patch.dict(
+                os.environ, {"ARTIFACT_DIR": str(artifact), "LLM_MUTANT_TRIAGE_ENABLED": "0"}
+            ):
+                self.assertEqual(tri.main(), 0)
+            self.assertFalse((artifact / "mutation_triage.md").is_file())
+            # provider failure -> fail-open, unclassified
+            with mock.patch.dict(os.environ, {"ARTIFACT_DIR": str(artifact)}):
+                with mock.patch.object(
+                    tri,
+                    "resolve_config",
+                    side_effect=ValueError("no provider"),
+                ):
+                    self.assertEqual(tri.main(), 0)
+                self.assertIn("No survivors", (artifact / "mutation_triage.md").read_text(encoding="utf-8"))
+                data = json.loads(report.read_text(encoding="utf-8"))
+                self.assertNotIn("triage", data)
+
+    def test_triage_updates_report(self):
+        import llm_mutant_triage as tri
+
+        with tempfile.TemporaryDirectory() as td:
+            artifact = Path(td)
+            report = artifact / "mutation.json"
+            report.write_text(
+                json.dumps(
+                    {"status": "ok", "survivors": [{"key": "k1", "diff": "- a + b\n+ a - b"}]}
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"ARTIFACT_DIR": str(artifact)}):
+                with mock.patch.object(
+                    tri, "chat", return_value='{"label": "actionable", "reason": "weak assert"}'
+                ):
+                    self.assertEqual(tri.main(), 0)
+            data = json.loads(report.read_text(encoding="utf-8"))
+            self.assertEqual(data["triage"][0]["label"], "actionable")
+            self.assertIn("actionable", (artifact / "mutation_triage.md").read_text(encoding="utf-8"))
+
+
+class MutationWorkerTest(unittest.TestCase):
+    def _targets_dir(self, td: Path) -> None:
+        (Path(td) / "on.yaml").write_text(
+            "id: on\ngithub: WiredMind2/On\nmutation:\n  nightly: true\n", encoding="utf-8"
+        )
+        (Path(td) / "off.yaml").write_text(
+            "id: off\ngithub: WiredMind2/Off\nmutation:\n  nightly: false\n", encoding="utf-8"
+        )
+        (Path(td) / "_example.yaml").write_text("id: x\ngithub: WiredMind2/X\n", encoding="utf-8")
+
+    def test_nightly_repos_filters_by_flag(self):
+        import mutation_worker as mw
+
+        with tempfile.TemporaryDirectory() as td:
+            self._targets_dir(Path(td))
+            with mock.patch.dict(os.environ, {"CLUSTERFUZZ_TARGETS_DIR": td}):
+                repos = mw.nightly_repos()
+        self.assertEqual([r["repo"] for r in repos], ["WiredMind2/On"])
+
+    def test_enqueue_nightly_dedupes_on_interval_and_pending(self):
+        import mutation_worker as mw
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            envs = {
+                "MUTATION_QUEUE_DIR": str(root / "queue"),
+                "CLUSTERFUZZ_TARGETS_DIR": td,
+            }
+            self._targets_dir(root)
+            with mock.patch.dict(os.environ, envs):
+                self.assertEqual(mw.enqueue_nightly(), 1)
+                jobs = list((root / "queue").glob("job-*.json"))
+                self.assertEqual(len(jobs), 1)
+                # inside the interval -> nothing new
+                self.assertEqual(mw.enqueue_nightly(), 0)
+                # after the interval, but a job is already pending -> nothing
+                state = mw.load_schedule_state()
+                state["last_full"]["wiredmind2/on"] = 0
+                mw.save_schedule_state(state)
+                self.assertEqual(mw.enqueue_nightly(), 0)
+                self.assertEqual(len(list((root / "queue").glob("job-*.json"))), 1)
+                # past the interval with no pending job -> enqueues again
+                for job in (root / "queue").glob("job-*.json"):
+                    job.unlink()
+                self.assertEqual(mw.enqueue_nightly(), 1)
+            final_jobs = list((root / "queue").glob("job-*.json"))
+            self.assertEqual(len(final_jobs), 1)
+            data = json.loads(final_jobs[0].read_text(encoding="utf-8"))
+            self.assertEqual(data["kind"], "mutation")
+            self.assertEqual(data["repo"], "WiredMind2/On")
+
+    def test_claim_and_finish(self):
+        import mutation_worker as mw
+
+        with tempfile.TemporaryDirectory() as td:
+            job = Path(td) / "job-1.json"
+            job.write_text("{}", encoding="utf-8")
+            running = mw.claim_job(job)
+            self.assertIsNotNone(running)
+            self.assertFalse(job.exists())
+            mw.finish_job(running, True)
+            self.assertTrue((Path(td) / "job-1.json.done").is_file())
+            job2 = Path(td) / "job-2.json"
+            job2.write_text("{}", encoding="utf-8")
+            running2 = mw.claim_job(job2)
+            mw.finish_job(running2, False)
+            self.assertTrue((Path(td) / "job-2.json.failed").is_file())
+
+    def test_clone_or_update_paths(self):
+        import mutation_worker as mw
+
+        calls: list[list[str]] = []
+
+        def fake_git(args, token="", check=True):
+            calls.append(args)
+            if args[-1] == "HEAD":
+                return subprocess.CompletedProcess(args, 0, "abc123\n", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as td:
+            checkout = Path(td) / "checkout"
+            with mock.patch.object(mw, "_git", side_effect=fake_git):
+                sha = mw.clone_or_update("WiredMind2/On", checkout, "", "")
+            self.assertEqual(sha, "abc123")
+            self.assertIn("clone", calls[0])
+            # existing checkout -> fetch/reset/clean, preserving mutants/
+            calls.clear()
+            (checkout / ".git").mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(mw, "_git", side_effect=fake_git):
+                mw.clone_or_update("WiredMind2/On", checkout, "", "")
+            flat = [x for cmd in calls for x in cmd]
+            self.assertIn("fetch", flat)
+            self.assertIn("--hard", flat)
+            self.assertIn("-e", flat)
+            self.assertIn("mutants", flat)
+
+    def test_process_job_writes_results(self):
+        import mutation_score
+        import mutation_worker as mw
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            checkout = root / "slug" / "checkout"
+            (checkout / ".git").mkdir(parents=True)
+            job = root / "job-1.json"
+            job.write_text(
+                json.dumps({"kind": "mutation", "repo": "WiredMind2/On", "target_id": "on", "scope": "full"}),
+                encoding="utf-8",
+            )
+            captured: dict = {}
+
+            def fake_main(argv):
+                out = argv[argv.index("--out") + 1]
+                Path(out).write_text(
+                    json.dumps({"status": "ok", "score": 91.0, "counters": {"killed": 9, "survived": 1}}),
+                    encoding="utf-8",
+                )
+                captured["argv"] = argv
+                return 0
+
+            with mock.patch.object(mw, "clone_or_update", return_value="abc123"), mock.patch.object(
+                mw, "find_or_create_venv", return_value=("python", [])
+            ), mock.patch.object(mutation_score, "main", side_effect=fake_main), mock.patch.dict(
+                os.environ,
+                {
+                    "MUTATION_WORK_DIR": str(root / "work"),
+                    "MUTATION_RESULTS_DIR": str(root / "results"),
+                },
+            ):
+                self.assertTrue(mw.process_job(job))
+            self.assertIn("--full", captured["argv"])
+            latest = json.loads((root / "results" / "on" / "latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(latest["repo"], "WiredMind2/On")
+            self.assertEqual(latest["sha"], "abc123")
+            self.assertEqual(latest["score"], 91.0)
+            history = (root / "results" / "on" / "history.jsonl").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(history), 1)
+            self.assertEqual(json.loads(history[0])["score"], 91.0)
+
+
 if __name__ == "__main__":
     unittest.main()

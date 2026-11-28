@@ -24,6 +24,7 @@ if str(_SCRIPTS) not in sys.path:
 
 from asan_helpers import crash_signature, is_demo_boom_crash, parse_asan  # noqa: E402
 from llm_repo_review import load_review  # noqa: E402
+from mutation_score import render_mutation_section  # noqa: E402
 from post_pr_comments import (  # noqa: E402
     COMMENT_POSTED_MARKER,
     build_review_body,
@@ -207,6 +208,7 @@ def augment_review_body(
     permission_note: str = "",
     crash_links: list[str] | None = None,
     setup_note: str = "",
+    mutation_md: str = "",
 ) -> str:
     extra: list[str] = []
     status = (review or {}).get("status") or "ok"
@@ -221,6 +223,9 @@ def augment_review_body(
         extra.append("These findings are from code review. The fuzzer did not reproduce them.")
         extra.append("")
         extra.append(rendered or "No inferred findings.")
+        extra.append("")
+    if mutation_md.strip():
+        extra.append(mutation_md.strip())
         extra.append("")
     if setup_note.strip():
         extra.append(setup_note.strip())
@@ -558,12 +563,21 @@ def publish(artifact_dir: Path) -> int:
         title=env("REVIEW_TITLE"),
         smoke_demo=smoke,
     )
+    mutation_json = artifact_dir / "mutation.json"
+    mutation_md = ""
+    if mutation_json.is_file():
+        try:
+            mutation_report = json.loads(mutation_json.read_text(encoding="utf-8", errors="replace"))
+            mutation_md = render_mutation_section(mutation_report)
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"warning: mutation report ignored: {exc}", file=sys.stderr)
     body = augment_review_body(
         base,
         review=review,
         permission_note=permission_note,
         crash_links=crash_links,
         setup_note=setup_note,
+        mutation_md=mutation_md,
     )
     if dry:
         print(body)

@@ -433,6 +433,44 @@ else
   REVIEW_CMD+=(--base "${BASE_SHA:-}" --head "${GITHUB_SHA:-HEAD}")
 fi
 "${REVIEW_CMD[@]}" || true
+
+# --- Mutation stage (opt-in via target YAML mutation.enabled; Python targets
+# only, and only on PR jobs — runs AFTER llm_repo_review so review.diff exists,
+# BEFORE publish so the score lands in the same bot comment). Fail-open: the
+# job outcome and crash reporting never depend on this stage. ---
+if [[ "${MUTATION_PR_ENABLED:-0}" == "1" && "${ONBOARD:-0}" != "1" && -n "${BASE_SHA:-}" ]]; then
+  if [[ "${ENGINE}" != "atheris" ]]; then
+    log "mutation stage skipped (engine ${ENGINE} — mutmut is Python-only)"
+  else
+    log "mutation stage (budget ${MUTATION_PR_SECONDS:-300}s)"
+    # Paths passed via argv (never interpolated into the python source, so
+    # quote characters in paths cannot break the script).
+    python3 -c "
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from publish_findings import touched_lines_from_diff
+diff = Path(sys.argv[2])
+text = diff.read_text(encoding='utf-8', errors='replace') if diff.is_file() else ''
+changed = sorted(p for p in touched_lines_from_diff(text) if p.endswith('.py'))
+Path(sys.argv[3]).write_text(json.dumps(changed))
+print('changed py files:', changed)
+" "${DEPLOY_DIR}/scripts" "${ARTIFACT_DIR}/review.diff" "${ARTIFACT_DIR}/changed_py.json" || true
+    GEN_ARGS=()
+    if [[ "${MUTATION_LLM_MUTANTS:-0}" == "1" ]]; then
+      python3 "${DEPLOY_DIR}/scripts/llm_mutant_generate.py" \
+        --repo-root "${REPO_ROOT}" --artifact-dir "${ARTIFACT_DIR}" || true
+      GEN_ARGS+=(--llm-mutants-json "${ARTIFACT_DIR}/llm_mutants.json")
+    fi
+    python3 "${DEPLOY_DIR}/scripts/mutation_score.py" \
+      --repo-root "${REPO_ROOT}" --artifact-dir "${ARTIFACT_DIR}" \
+      --changed-json "${ARTIFACT_DIR}/changed_py.json" \
+      --budget-s "${MUTATION_PR_SECONDS:-300}" \
+      ${GEN_ARGS+"${GEN_ARGS[@]}"} || true
+    python3 "${DEPLOY_DIR}/scripts/llm_mutant_triage.py" || true
+  fi
+fi
+
 python3 "${DEPLOY_DIR}/scripts/publish_findings.py"
 
 if [[ "${LLM_FUZZ_BG_ENABLED:-0}" == "1" && "${SMOKE_DEMO}" != "1" ]]; then

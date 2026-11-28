@@ -1,0 +1,46 @@
+# Optional nightly mutation baseline worker.
+# Requires env/mutation.env (copy from env/mutation.env.example; add a token
+# only when private repos are targets).
+#
+#   docker compose -f docker-compose.mutation.yml --env-file env/mutation.env \
+#     up -d --build cf-mutation-worker
+#
+# The worker is deliberately its own service: mutation runs saturate cores and
+# must not starve cf-bot / fuzzing runners on the same host.
+
+services:
+  cf-mutation-worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.mutation
+    image: clusterfuzz-mutation-worker:local
+    container_name: clusterfuzz-cf-mutation-worker
+    network_mode: host
+    restart: unless-stopped
+    working_dir: /opt/clusterfuzz/deploy
+    env_file:
+      - env/mutation.env
+    environment:
+      MUTATION_QUEUE_DIR: /data/mutation_queue
+      MUTATION_WORK_DIR: /data/mutation_work
+      MUTATION_RESULTS_DIR: /data/mutation_results
+      MUTATION_MAX_CHILDREN: ${MUTATION_MAX_CHILDREN:-2}
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ../data:/data
+      - .:/opt/clusterfuzz/deploy:ro
+    # Soft resource caps: mutation workers otherwise see host cores.
+    cpus: 2.0
+    mem_limit: 4g
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "test -f /data/mutation_queue/worker-heartbeat && [ $$(( $$(date +%s) - $$(stat -c %Y /data/mutation_queue/worker-heartbeat) )) -lt 300 ]",
+        ]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
