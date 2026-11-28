@@ -75,7 +75,7 @@ _SURVIVOR_DIFF_CHARS = 2000
 # (status_by_exit_code: killed, no_tests, suspicious, survived, skipped, timeout).
 _FINAL_STATUSES = ("killed", "survived", "timeout", "suspicious")
 _SIGNAL_GRACE_S = 20.0
-_MUTMUT_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+")
+_MUTMUT_VERSION_RE = re.compile(r"(\d+\.\d+\.\d+)")
 
 
 def env(name: str, default: str | None = None) -> str | None:
@@ -438,12 +438,15 @@ def find_or_create_venv(repo_root: Path) -> tuple[str | None, list[str]]:
 
 
 def check_mutmut_version(venv_python: str) -> str | None:
-    """Return the mutmut version string, or None when it cannot be read."""
+    """Return the mutmut version string, or None when it cannot be read.
+
+    click prints ``mutmut, version 3.8.1`` — match anywhere, not anchored.
+    """
     proc = _run_cmd([venv_python, "-m", "mutmut", "--version"], cwd=Path("."), timeout_s=30)
     if proc.returncode != 0:
         return None
     m = _MUTMUT_VERSION_RE.search((proc.stdout or "").strip())
-    return m.group(0) if m else None
+    return m.group(1) if m else None
 
 
 def _terminate_group(proc: subprocess.Popen[str]) -> None:
@@ -529,7 +532,13 @@ def run_mutmut(
 def collect_results(
     venv_python: str, repo_root: Path
 ) -> tuple[dict[str, int], dict[str, int], list[dict[str, str]], list[str]]:
-    """export-cicd-stats -> counters; results --all -> status counts; survivors."""
+    """export-cicd-stats -> counters; plain `results` -> survivors.
+
+    ``mutmut results`` (no flags) lists every non-killed status — exactly the
+    mutants we care about (survived/timeout/suspicious/no_tests). Killed counts
+    come from the stats JSON; click >= 8.4 rejects a bare ``--all`` on this
+    command ("Option '--all' requires an argument", observed on the live host).
+    """
     notes: list[str] = []
     proc = _run_cmd([venv_python, "-m", "mutmut", "export-cicd-stats"], cwd=repo_root, timeout_s=60)
     stats_path = repo_root / "mutants" / "mutmut-cicd-stats.json"
@@ -541,9 +550,13 @@ def collect_results(
 
     statuses: dict[str, int] = {}
     survivors: list[dict[str, str]] = []
-    proc = _run_cmd([venv_python, "-m", "mutmut", "results", "--all"], cwd=repo_root, timeout_s=60)
+    proc = _run_cmd([venv_python, "-m", "mutmut", "results"], cwd=repo_root, timeout_s=60)
     if proc.returncode == 0:
-        statuses = status_counts_from_results(proc.stdout or "")
+        parsed = status_counts_from_results(proc.stdout or "")
+        statuses.update(parsed)
+        # Killed mutants are hidden by plain `results`; take the count from stats.
+        if counters.get("killed"):
+            statuses["killed"] = counters["killed"]
         for key in survivors_from_results_text(proc.stdout or "")[:_SURVIVOR_CAP]:
             entry: dict[str, str] = {"key": key, "path": "", "diff": ""}
             show = _run_cmd([venv_python, "-m", "mutmut", "show", key], cwd=repo_root, timeout_s=60)
