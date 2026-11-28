@@ -23,9 +23,19 @@ log() { echo "==> mutation_selftest: $*"; }
 log "fixture: ${FIXTURE_DIR}"
 cd "${FIXTURE_DIR}"
 
-"${PYTHON_BIN}" -m pip install --quiet "mutmut==${MUTMUT_VERSION}"
-"${PYTHON_BIN}" -m mutmut run --max-children 2 || true
-"${PYTHON_BIN}" -m mutmut export-cicd-stats
+# Bootstrap a dedicated venv: bare `pip install` is refused on externally
+# managed hosts (PEP 668, e.g. Ubuntu 24.04), and mutmut needs POSIX fork
+# anyway, so the interpreter choice must not depend on system packages.
+VENV_DIR="${FIXTURE_DIR}/.venv"
+if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
+  log "creating ${VENV_DIR} (mutmut==${MUTMUT_VERSION})"
+  "${PYTHON_BIN}" -m venv "${VENV_DIR}"
+  "${VENV_DIR}/bin/python" -m pip install --quiet "mutmut==${MUTMUT_VERSION}"
+fi
+VPY="${VENV_DIR}/bin/python"
+
+"${VPY}" -m mutmut run --max-children 2 || true
+"${VPY}" -m mutmut export-cicd-stats
 
 MUTMUT_VERSION="${MUTMUT_VERSION}" python3 - <<'PY'
 import json, os
