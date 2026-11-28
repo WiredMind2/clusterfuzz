@@ -10,9 +10,9 @@ Index of work items for the clusterfuzz farm (deploy glue).
 - [US-004: LLM triage of surviving mutants](items/US-004.md) — In progress (implemented; live verification pending)
 - [US-005: LLM mutant generation over PR diffs](items/US-005.md) — In progress (implemented; live verification pending)
 - [US-006: Harness proposals carry mutation evidence](items/US-006.md) — In progress (implemented; live verification pending)
-- [US-007: Quick PR mutation pass with bounded runtime](items/US-007.md) — Ready
-- [US-008: Skip unchanged repos in the nightly schedule](items/US-008.md) — Ready
-- [US-009: Manual full-run trigger](items/US-009.md) — Ready
+- [US-007: Quick PR pass with bounded runtime](items/US-007.md) — In progress (implemented; live verification partial)
+- [US-008: Skip unchanged repos in the nightly schedule](items/US-008.md) — In progress (implemented; live verification partial)
+- [US-009: Manual full-run trigger](items/US-009.md) — In progress (implemented; live verification partial)
 
 ## Epics / icebox
 
