@@ -1549,7 +1549,7 @@ class LlmMutantTriageTest(unittest.TestCase):
             report = artifact / "mutation.json"
             report.write_text(json.dumps({"status": "ok", "survivors": []}), encoding="utf-8")
             with mock.patch.dict(os.environ, {"ARTIFACT_DIR": str(artifact)}):
-                self.assertEqual(tri.main(), 0)
+                self.assertEqual(tri.main([]), 0)
             self.assertFalse((artifact / "mutation_triage.md").is_file())
             # disabled
             report.write_text(
@@ -1558,7 +1558,7 @@ class LlmMutantTriageTest(unittest.TestCase):
             with mock.patch.dict(
                 os.environ, {"ARTIFACT_DIR": str(artifact), "LLM_MUTANT_TRIAGE_ENABLED": "0"}
             ):
-                self.assertEqual(tri.main(), 0)
+                self.assertEqual(tri.main([]), 0)
             self.assertFalse((artifact / "mutation_triage.md").is_file())
             # provider failure -> fail-open, unclassified
             with mock.patch.dict(os.environ, {"ARTIFACT_DIR": str(artifact)}):
@@ -1567,7 +1567,7 @@ class LlmMutantTriageTest(unittest.TestCase):
                     "resolve_config",
                     side_effect=ValueError("no provider"),
                 ):
-                    self.assertEqual(tri.main(), 0)
+                    self.assertEqual(tri.main([]), 0)
                 self.assertIn("No survivors", (artifact / "mutation_triage.md").read_text(encoding="utf-8"))
                 data = json.loads(report.read_text(encoding="utf-8"))
                 self.assertNotIn("triage", data)
@@ -1588,7 +1588,7 @@ class LlmMutantTriageTest(unittest.TestCase):
                 with mock.patch.object(
                     tri, "chat", return_value='{"label": "actionable", "reason": "weak assert"}'
                 ):
-                    self.assertEqual(tri.main(), 0)
+                    self.assertEqual(tri.main([]), 0)
             data = json.loads(report.read_text(encoding="utf-8"))
             self.assertEqual(data["triage"][0]["label"], "actionable")
             self.assertIn("actionable", (artifact / "mutation_triage.md").read_text(encoding="utf-8"))
