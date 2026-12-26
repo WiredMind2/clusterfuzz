@@ -29,8 +29,15 @@ jobs:
 
       - name: Unit tests
         run: |
-          python3 -m pip install --user 'PyJWT[crypto]>=2.8' >/dev/null
-          python3 -m unittest discover -s deploy/tests -v
+          # PEP 668 hosts (Ubuntu 24.04, the self-hosted runner) refuse a bare pip install.
+          # Ubuntu splits ensurepip into python3-venv; without it the venv has no pip.
+          if ! python3 -c 'import ensurepip' 2>/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq python3-venv >/dev/null
+          fi
+          python3 -m venv "$RUNNER_TEMP/glue-venv"
+          "$RUNNER_TEMP/glue-venv/bin/pip" install --quiet 'PyJWT[crypto]>=2.8'
+          "$RUNNER_TEMP/glue-venv/bin/python" -m unittest discover -s deploy/tests -v
 
       - name: Patch dry-run
         run: |
